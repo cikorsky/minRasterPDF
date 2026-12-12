@@ -14,13 +14,17 @@ minRasterPDF/
 ├── src-tauri/                  # Tauri v2 桌面宿主（最小化权限白名单、批处理调度与二进制 1:1 对比 IPC）
 ├── src/                        # React 19 + TypeScript + Vite 横向分层工作台
 ├── scripts/
-│   ├── fetch-pdfium.sh         # 自动获取各平台 PDFium 动态库（不入库）
+│   ├── fetch-pdfium.sh         # 自动获取 macOS/Linux/Git-Bash 平台 PDFium 动态库（不入库）
+│   ├── fetch-pdfium.ps1        # Windows PowerShell 原生获取 pdfium.dll（支持 Agent 免客户端启动）
 │   └── package-release.sh      # 统一打包带版本号的桌面端与 CLI 发布归档及 SHA256SUMS
+├── skills/
+│   └── minrasterpdf/SKILL.md   # 面向 Claude Code / Codex / Cursor / Antigravity 的标准 Agent 技能
 ├── docs/
 │   ├── assets/                 # README 视觉资产（logo / architecture / tech-route，已压缩体积）
 │   ├── packaging/              # Homebrew Cask 与 Windows Winget 分发清单模板
 │   ├── ci.example.yml          # GitHub Actions 三端 CI 模板（需要时复制至 .github/workflows/ci.yml）
 │   └── release.example.yml     # GitHub Actions 多端发版模板（所有 Release 资产自动携带版本号）
+├── AGENTS.md                   # AI Agent 跨平台零 GUI CLI 操作指南与退出码契约
 ├── CHANGELOG.md
 ├── README.md                   # English README
 └── README.zh-CN.md             # 简体中文文档

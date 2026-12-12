@@ -113,6 +113,46 @@ cargo build --release -p minrasterpdf-cli
 | `verify` | 检验 0 字体、0 文本、书签与 SSIMULACRA2 | `--pages`、`--dpi`、`--password`、`--report-csv`、`--json` |
 | `doctor` | 检查 PDFium 动态库、`jbig2` 与并发线程数 | — |
 
+## 给 AI Agent 使用（跨平台免客户端直跑）
+
+在 Windows、Linux、WSL 或尚未发布桌面客户端的平台上，无需安装或编译 Tauri 桌面端（也无需 Node.js / pnpm / WebView），只需 `Rust` + 单二进制 CLI，即可让任意 AI Coding Agent（Claude Code、Codex、Cursor、Antigravity 等）直接克隆仓库或安装技能包并全自动处理 PDF。
+
+仓库已内置标准 Agent 契约与可复用技能文件：
+- 仓库级操作说明：[AGENTS.md](AGENTS.md)
+- 标准 Agent Skill：[skills/minrasterpdf/SKILL.md](skills/minrasterpdf/SKILL.md)
+
+### 方式一：给 AI Agent 发送的一键提示词
+
+将以下提示词直接发给您的 AI 助手即可（把路径和水印换成您的实际需求）：
+
+```text
+请先克隆 https://github.com/cikorsky/minRasterPDF.git，并按仓库内的 AGENTS.md 与 skills/minrasterpdf/SKILL.md 初始化无客户端 CLI（macOS/Linux 用 ./scripts/fetch-pdfium.sh，Windows PowerShell 用 .\scripts\fetch-pdfium.ps1）。完成后帮我处理 <输入PDF或文件夹路径>：使用 balanced 档位转为防复制图片 PDF，叠加“内部资料 禁止复制”水印（--watermark-mode overlay），保留全部目录书签并输出到 *_minraster.pdf，最后运行 verify --json 确认 0 字体、0 文本并汇报压缩前后体积对比与 SSIMULACRA2 分数。
+```
+
+### 方式二：三端最小化 CLI 环境拉起（Agent / 终端通用）
+
+```bash
+# macOS / Linux
+git clone https://github.com/cikorsky/minRasterPDF.git && cd minRasterPDF
+./scripts/fetch-pdfium.sh
+cargo build --release -p minrasterpdf-cli
+./target/release/minrasterpdf doctor
+```
+
+```powershell
+# Windows (PowerShell)
+git clone https://github.com/cikorsky/minRasterPDF.git; Set-Location minRasterPDF
+.\scripts\fetch-pdfium.ps1
+cargo build --release -p minrasterpdf-cli
+.\target\release\minrasterpdf.exe doctor
+```
+
+### 面向 Agent 的确定性接口与退出码
+
+- **结构化输出**：`compress` 与 `verify` 均支持 `--json` 机器可读输出；`batch` 支持 `--report report.json` 或 `report.csv` 汇总整批文件指标。
+- **固定退出码（`verify`）**：`0` 表示防复制门禁通过（`font_objects_count == 0` 且 `extracted_text_chars == 0`）；`1` 表示输入路径、密码或 I/O 异常；`2` 表示仍残留字体或可提取文本。
+- **默认省体积水印**：建议默认传入 `--watermark-mode overlay`（全本共用 1 份 `/SMask` 图层），避免多页纯文档水印膨胀。
+
 ## 常见问题（Troubleshooting）
 
 1. **为什么有些纯文字的原版矢量 PDF 转换后文件反而比原文件更大？** 纯文字矢量 PDF 仅保存紧凑的排版与字形指令（常为 15–30 KB/页），光栅化为 250 DPI 防复制图片后约为 60–80 KB/页，属于正常的物理体积边界；而若是其他软件导出的一两百 MB 图片型 PDF 或图文密集的高清 PPT，`minRasterPDF` 通常可缩减 70%–85%。

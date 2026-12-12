@@ -113,6 +113,44 @@ cargo build --release -p minrasterpdf-cli
 | `verify` | Audit zero fonts, zero text, outlines, and SSIMULACRA2 | `--pages`, `--dpi`, `--password`, `--report-csv`, `--json` |
 | `doctor` | Inspect PDFium path, external `jbig2`, and CPU threads | — |
 
+## Using with AI Agents (Any OS, No Desktop App Required)
+
+On **Windows, Linux, WSL, or headless servers** without a prebuilt desktop installer, users do **not** need Node.js, pnpm, or Tauri WebView dependencies. Any AI coding agent (Claude Code, Codex, Cursor, Antigravity, etc.) can bootstrap the Pure Rust CLI in two commands and handle PDFs end-to-end.
+
+Agent-ready docs bundled in this repository:
+- Repository agent instructions: [AGENTS.md](AGENTS.md)
+- Reusable Agent Skill: [skills/minrasterpdf/SKILL.md](skills/minrasterpdf/SKILL.md)
+
+### 1. Copy-Paste Prompt for Your AI Agent
+
+```text
+Clone https://github.com/cikorsky/minRasterPDF.git and follow AGENTS.md and skills/minrasterpdf/SKILL.md to set up the headless CLI (run ./scripts/fetch-pdfium.sh on macOS/Linux or .\scripts\fetch-pdfium.ps1 in Windows PowerShell). Then process <INPUT_PDF_OR_FOLDER> using --preset balanced, add a light overlay watermark ("INTERNAL COPY" with --watermark-mode overlay), preserve all bookmarks, write to *_minraster.pdf without touching source files, and run verify --json to confirm 0 fonts, 0 extractable text, and SSIMULACRA2 scores before reporting the results.
+```
+
+### 2. Zero-GUI Cross-Platform Bootstrap
+
+```bash
+# macOS / Linux
+git clone https://github.com/cikorsky/minRasterPDF.git && cd minRasterPDF
+./scripts/fetch-pdfium.sh
+cargo build --release -p minrasterpdf-cli
+./target/release/minrasterpdf doctor
+```
+
+```powershell
+# Windows (PowerShell)
+git clone https://github.com/cikorsky/minRasterPDF.git; Set-Location minRasterPDF
+.\scripts\fetch-pdfium.ps1
+cargo build --release -p minrasterpdf-cli
+.\target\release\minrasterpdf.exe doctor
+```
+
+### 3. Machine-Readable Contract & Exit Codes
+
+- **Structured JSON / CSV**: Pass `--json` to `compress` / `verify`, and `--report report.json` (or `.csv`) to `batch` for deterministic parsing.
+- **Deterministic Exit Codes (`verify`)**: `0` = verified (`font_objects_count == 0` and `extracted_text_chars == 0`), `1` = runtime / I/O / password error, `2` = anti-copy gate failed.
+- **Zero-Bloat Default Watermark**: Prefer `--watermark-mode overlay` (single shared `/SMask`) so multi-page reports keep minimal size.
+
 ## Troubleshooting
 
 1. **Why did a pure-text editable PDF grow slightly when converted to an image PDF?** Text-only vector PDFs store compact font instructions (~15–30 KB/page), whereas rasterizing them at 250 DPI produces ~60–80 KB/page of lossless masks and images. By contrast, bloated image-based PDFs and media-heavy slide decks usually shrink by 70%–85%.
