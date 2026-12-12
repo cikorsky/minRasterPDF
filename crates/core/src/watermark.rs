@@ -1,11 +1,28 @@
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use ab_glyph::{point, Font, FontArc, PxScale, ScaleFont as _};
+use flate2::{write::ZlibEncoder, Compression};
 
-use crate::config::RgbBuf;
+use crate::config::{RgbBuf, WatermarkDensity, WatermarkStrength};
 
 static SYSTEM_FONT: OnceLock<Option<FontArc>> = OnceLock::new();
+
+#[derive(Debug, Clone)]
+pub struct WatermarkOptions<'a> {
+    pub text: &'a str,
+    pub strength: WatermarkStrength,
+    pub density: WatermarkDensity,
+}
+
+#[derive(Debug, Clone)]
+pub struct WatermarkOverlayAsset {
+    pub width: u32,
+    pub height: u32,
+    pub alpha: f32,
+    pub smask_flate: Vec<u8>,
+}
 
 fn candidate_font_paths() -> Vec<PathBuf> {
     let mut paths = Vec::new();
@@ -85,7 +102,6 @@ fn load_system_font() -> Option<&'static FontArc> {
                 let Ok(font) = FontArc::try_from_vec(bytes) else {
                     continue;
                 };
-                // Prefer a font that contains CJK ideographs.
                 if font.glyph_id('中').0 != 0 || font.glyph_id('内').0 != 0 {
                     return Some(font);
                 }
@@ -256,7 +272,6 @@ fn rasterize_text_with_font(font: &FontArc, text: &str, px_size: f32) -> Option<
         } else if ch.is_whitespace() {
             cursor_x += px_size * 0.35;
         } else {
-            // Fallback space rather than drawing ugly replacement boxes.
             cursor_x += px_size * 0.55;
         }
         prev_id = Some(gid);
@@ -345,81 +360,174 @@ fn sample_tile_bilinear(tile: &MaskTile, x: f32, y: f32) -> f32 {
     top + (bot - top) * fy
 }
 
-/// Apply subtle anti-aliased diagonal watermark across the RGB page (supports CJK + ASCII).
-pub fn apply_watermark(rgb: &mut RgbBuf, text: &str) {
+struct TileGrid {
+    tile: MaskTile,
+    cos_a: f32,
+    sin_a: f32,
+    rot_w: i32,
+    rot_h: i32,
+    step_x: i32,
+    step_y: i32,
+}
+
+fn build_tile_and_grid(
+    img_w: u32,
+    img_h: u32,
+    text: &str,
+    density: WatermarkDensity,
+) -> Option<TileGrid> {
     let trimmed = text.trim();
-    if trimmed.is_empty() || rgb.width < 32 || rgb.height < 32 {
-        return;
+    if trimmed.is_empty() || img_w < 32 || img_h < 32 {
+        return None;
     }
-
-    let short_side = rgb.width.min(rgb.height) as f32;
+    let short_side = img_w.min(img_h) as f32;
     let px_size = (short_side * 0.032).clamp(22.0, 52.0);
-
     let tile = if let Some(font) = load_system_font() {
         rasterize_text_with_font(font, trimmed, px_size)
             .or_else(|| rasterize_text_bitmap_fallback(trimmed, px_size))
     } else {
         rasterize_text_bitmap_fallback(trimmed, px_size)
-    };
+    }?;
 
-    let Some(tile) = tile else {
-        return;
-    };
-
-    // -28 degree counter-clockwise tilt in image coordinates (reading bottom-left -> top-right)
     let angle = -28.0_f32.to_radians();
     let cos_a = angle.cos();
     let sin_a = angle.sin();
-
     let tw = tile.width as f32;
     let th = tile.height as f32;
-    let half_w = tw * 0.5;
-    let half_h = th * 0.5;
-
     let rot_w = (tw * cos_a.abs() + th * sin_a.abs()).ceil() as i32;
     let rot_h = (tw * sin_a.abs() + th * cos_a.abs()).ceil() as i32;
 
-    let step_x = (rot_w + (px_size * 2.8) as i32).max(260);
-    let step_y = (rot_h + (px_size * 3.8) as i32).max(200);
+    let (gap_x_mul, gap_y_mul, min_x, min_y) = match density {
+        WatermarkDensity::Sparse => (4.5, 6.0, 340, 280),
+        WatermarkDensity::Normal => (2.8, 3.8, 260, 200),
+        WatermarkDensity::Dense => (1.5, 2.2, 190, 140),
+    };
+    let step_x = (rot_w + (px_size * gap_x_mul) as i32).max(min_x);
+    let step_y = (rot_h + (px_size * gap_y_mul) as i32).max(min_y);
 
-    let wm_gray = 132.0f32;
-    let max_alpha = 0.13f32;
-    let img_w = rgb.width as i32;
-    let img_h = rgb.height as i32;
+    Some(TileGrid {
+        tile,
+        cos_a,
+        sin_a,
+        rot_w,
+        rot_h,
+        step_x,
+        step_y,
+    })
+}
+
+fn fill_tile_coverage<F: FnMut(usize, usize, f32)>(
+    img_w: u32,
+    img_h: u32,
+    grid: &TileGrid,
+    mut plot: F,
+) {
+    let half_w = grid.tile.width as f32 * 0.5;
+    let half_h = grid.tile.height as f32 * 0.5;
+    let iw = img_w as i32;
+    let ih = img_h as i32;
 
     let mut row_idx = 0i32;
-    let mut cy = step_y / 3;
-    while cy < img_h + rot_h {
-        let row_shift = if row_idx % 2 == 1 { step_x / 2 } else { 0 };
-        let mut cx = -row_shift + step_x / 3;
-        while cx < img_w + rot_w {
-            let x_start = (cx - rot_w / 2 - 2).max(0);
-            let x_end = (cx + rot_w / 2 + 2).min(img_w - 1);
-            let y_start = (cy - rot_h / 2 - 2).max(0);
-            let y_end = (cy + rot_h / 2 + 2).min(img_h - 1);
+    let mut cy = grid.step_y / 3;
+    while cy < ih + grid.rot_h {
+        let row_shift = if row_idx % 2 == 1 { grid.step_x / 2 } else { 0 };
+        let mut cx = -row_shift + grid.step_x / 3;
+        while cx < iw + grid.rot_w {
+            let x_start = (cx - grid.rot_w / 2 - 2).max(0);
+            let x_end = (cx + grid.rot_w / 2 + 2).min(iw - 1);
+            let y_start = (cy - grid.rot_h / 2 - 2).max(0);
+            let y_end = (cy + grid.rot_h / 2 + 2).min(ih - 1);
 
             for py in y_start..=y_end {
                 let dy = (py - cy) as f32;
-                let row_off = (py as usize) * (rgb.width as usize);
                 for px in x_start..=x_end {
                     let dx = (px - cx) as f32;
-                    // Inverse rotation maps page coordinates back into tile coordinates.
-                    let tx = dx * cos_a + dy * sin_a + half_w;
-                    let ty = -dx * sin_a + dy * cos_a + half_h;
-                    let cov = sample_tile_bilinear(&tile, tx, ty);
+                    let tx = dx * grid.cos_a + dy * grid.sin_a + half_w;
+                    let ty = -dx * grid.sin_a + dy * grid.cos_a + half_h;
+                    let cov = sample_tile_bilinear(&grid.tile, tx, ty);
                     if cov > 0.02 {
-                        let a = (cov * max_alpha).min(max_alpha);
-                        let inv_a = 1.0 - a;
-                        let off = (row_off + px as usize) * 3;
-                        rgb.data[off] = (rgb.data[off] as f32 * inv_a + wm_gray * a) as u8;
-                        rgb.data[off + 1] = (rgb.data[off + 1] as f32 * inv_a + wm_gray * a) as u8;
-                        rgb.data[off + 2] = (rgb.data[off + 2] as f32 * inv_a + wm_gray * a) as u8;
+                        plot(px as usize, py as usize, cov);
                     }
                 }
             }
-            cx += step_x;
+            cx += grid.step_x;
         }
-        cy += step_y;
+        cy += grid.step_y;
         row_idx += 1;
     }
+}
+
+/// Burn anti-aliased diagonal watermark pixels directly into an RGB buffer.
+pub fn apply_watermark_with_options(rgb: &mut RgbBuf, opts: &WatermarkOptions<'_>) {
+    let Some(grid) = build_tile_and_grid(rgb.width, rgb.height, opts.text, opts.density) else {
+        return;
+    };
+
+    let wm_gray = 132.0f32;
+    let max_alpha = opts.strength.alpha();
+    let stride = rgb.width as usize;
+
+    fill_tile_coverage(rgb.width, rgb.height, &grid, |px, py, cov| {
+        let a = (cov * max_alpha).min(max_alpha);
+        let inv_a = 1.0 - a;
+        let off = (py * stride + px) * 3;
+        rgb.data[off] = (rgb.data[off] as f32 * inv_a + wm_gray * a) as u8;
+        rgb.data[off + 1] = (rgb.data[off + 1] as f32 * inv_a + wm_gray * a) as u8;
+        rgb.data[off + 2] = (rgb.data[off + 2] as f32 * inv_a + wm_gray * a) as u8;
+    });
+}
+
+/// Backward-compatible wrapper with Light strength & Normal density.
+pub fn apply_watermark(rgb: &mut RgbBuf, text: &str) {
+    apply_watermark_with_options(
+        rgb,
+        &WatermarkOptions {
+            text,
+            strength: WatermarkStrength::Light,
+            density: WatermarkDensity::Normal,
+        },
+    );
+}
+
+/// Build a single compact 8-bit grayscale SMask overlay shared once across the whole PDF.
+pub fn build_watermark_overlay_asset(
+    ref_width_pt: f32,
+    ref_height_pt: f32,
+    opts: &WatermarkOptions<'_>,
+) -> Option<WatermarkOverlayAsset> {
+    let trimmed = opts.text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let max_pt = ref_width_pt.max(ref_height_pt).max(1.0);
+    let scale = (960.0 / max_pt).clamp(0.4, 2.0);
+    let w = ((ref_width_pt * scale).round() as u32).clamp(320, 1100);
+    let h = ((ref_height_pt * scale).round() as u32).clamp(320, 1100);
+
+    let grid = build_tile_and_grid(w, h, trimmed, opts.density)?;
+
+    let mut mask = vec![0u8; (w as usize) * (h as usize)];
+    let stride = w as usize;
+    fill_tile_coverage(w, h, &grid, |px, py, cov| {
+        let v = (cov * 255.0).round().clamp(0.0, 255.0) as u8;
+        let idx = py * stride + px;
+        if v > mask[idx] {
+            mask[idx] = v;
+        }
+    });
+
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
+    if enc.write_all(&mask).is_err() {
+        return None;
+    }
+    let Ok(smask_flate) = enc.finish() else {
+        return None;
+    };
+
+    Some(WatermarkOverlayAsset {
+        width: w,
+        height: h,
+        alpha: opts.strength.alpha(),
+        smask_flate,
+    })
 }

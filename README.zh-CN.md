@@ -31,9 +31,9 @@
 
 ![minRasterPDF 项目系统架构图](docs/assets/architecture.zh-CN.png)
 
-- **桌面端与 CLI 入口（`src/`、`src-tauri/`、`crates/cli/`）**：Tauri v2 + React 19 采用横向分步工作台（支持 PDF/文件夹拖放导入、长文件名视口自适应悬浮提示、默认一键打开源文件目录，以及 **1:1 适应窗口 / 100% / 200% 拉帘对比**弹窗），配套仅 `2.5 MB` 的跨平台 CLI。
-- **编排与防覆盖安全门（`crates/core/src/pipeline.rs`、`src-tauri/src/commands.rs`）**：按页面宽高比自动识别 `doc-mrc` / `ppt-adaptive` 路线，提取并重建多级中文目录书签，通过 `ab_glyph` 叠加中英文防泄密水印，并在 Rust 后端硬拦截任何覆盖源文件的写入请求（`UNSAFE_OUTPUT_PATH`）。
-- **双路线纯 Rust 核心引擎（`crates/core/`）**：整合 `pdfium-render`（开启批注与表单渲染确保印章不漏）、纯 Rust O(N) 形态学与 Voronoi 孔洞延拓（`morph.rs`）、`fax` CCITT4 / `flate2` 无损掩码、`mozjpeg` + 内存 `ssimulacra2` 感知搜索、`quantette` 调色板编码以及 `lopdf` 零字体组装。
+- **桌面端与 CLI 入口（`src/`、`src-tauri/`、`crates/cli/`）**：Tauri v2 + React 19 横向三模块工作台（PDF/文件夹拖放、设置自动持久化与一键恢复默认、单行路线覆写、密码解锁弹窗、实时 Canvas 水印预览、CSV/JSON 批量质检报告导出，以及支持真实 0 字体/0 文本校验、键盘快捷键与书签章节跳转的 **1:1 二进制拉帘对比**弹窗），配套单二进制跨平台 CLI。
+- **并发编排与流式安全底座（`crates/core/`、`src-tauri/src/commands.rs`）**：进程级 PDFium 互斥锁 `lock_pdfium()` 与异步 IPC、有界生产者-消费者并发流水线、零拷贝流式 PDF 1.5 写入器 `StreamingPdfWriter`（同目录 `.minraster.tmp -> sync_data -> rename` 原子落盘，取消不删旧输出文件）、UTF-16BE 与 `NamedDestination` 目录解析、`max_edge_px` 超大图防 OOM 护栏与硬拦截 `UNSAFE_OUTPUT_PATH`。
+- **双路线纯 Rust 核心引擎（`crates/core/`）**：整合 `pdfium-render`（开启批注与表单渲染保红章）、纯 Rust O(N) 形态学与 Voronoi 孔洞延拓（`morph.rs`）、`fax` CCITT4 / `flate2` 无损掩码、`mozjpeg` + 内存 `ssimulacra2` 感知搜索、`quantette` 调色板编码以及双模式 `ab_glyph` 中英文防泄密水印（默认全本共享单个透明 `/SMask` 图层几乎零体积增量，可选像素硬烧录）。
 
 ## 项目实现技术路线
 
@@ -107,10 +107,10 @@ cargo build --release -p minrasterpdf-cli
 
 | 子命令 | 用途 | 常用参数 |
 | --- | --- | --- |
-| `compress` | 压缩单个 PDF（MRC 或自适应路线） | `--mode`、`--preset`、`--mask-codec`、`--watermark`、`--pages`、`--save-raster`、`--drop-bookmarks`、`--json` |
+| `compress` | 压缩单个 PDF（MRC 或自适应路线） | `--mode`、`--preset`、`--mask-codec`、`--watermark`、`--watermark-mode`、`--watermark-strength`、`--watermark-density`、`--password`、`--pages`、`--save-raster`、`--drop-bookmarks`、`--json` |
 | `rasterize` | 导出常规固定 DPI JPEG 图片型 PDF | `--dpi`、`--quality`、`--watermark`、`--drop-bookmarks` |
-| `batch` | 递归批量压缩目录内全部 PDF | `--output-dir`、`--mode`、`--preset`、`--mask-codec`、`--workers`、`--watermark` |
-| `verify` | 检验 0 字体、0 文本、书签与 SSIMULACRA2 | `--pages`、`--dpi`、`--json` |
+| `batch` | 递归批量压缩目录内全部 PDF | `--output-dir`、`--mode`、`--preset`、`--mask-codec`、`--workers`、`--watermark`、`--watermark-mode`、`--watermark-strength`、`--watermark-density`、`--password`、`--report` |
+| `verify` | 检验 0 字体、0 文本、书签与 SSIMULACRA2 | `--pages`、`--dpi`、`--password`、`--report-csv`、`--json` |
 | `doctor` | 检查 PDFium 动态库、`jbig2` 与并发线程数 | — |
 
 ## 常见问题（Troubleshooting）
@@ -124,9 +124,9 @@ cargo build --release -p minrasterpdf-cli
 - **100% 本地离线处理**：所有文档光栅化、水印叠加、压缩与画质比对均在用户本机执行，绝不上传任何文档数据。
 - **纯净商业友好协议（Apache-2.0）**：本项目依据 [Apache License 2.0](LICENSE) 开源，核心依赖全数兼容商用（`pdfium-render` MIT/Apache-2.0、`lopdf` MIT、`mozjpeg` IJG、`ssimulacra2` BSD-2-Clause、`quantette` MIT/Apache-2.0、`fax` MIT、`ab_glyph` Apache-2.0），不含 AGPL/GPL 传染依赖。
 
-## 开发与贡献
+## 开发、分发与贡献
 
-请参阅 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [CHANGELOG.md](CHANGELOG.md)。
+请参阅 [CONTRIBUTING.md](CONTRIBUTING.md)、[CHANGELOG.md](CHANGELOG.md) 以及 `docs/packaging/` 下的 Homebrew Cask / Winget 分发模板。
 
 ```bash
 cargo fmt --all -- --check

@@ -1,10 +1,13 @@
+use std::fs::File;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use minrasterpdf_core::{
-    compress_pdf, find_pdfium_library, rasterize_pdf, verify_compressed_pdf, CompressConfig,
-    MaskCodecType, ModeType, PresetType,
+    compress_pdf, find_pdfium_library, rasterize_pdf, verify_compressed_pdf_with_password,
+    CompressConfig, MaskCodecType, ModeType, PresetType, WatermarkDensity, WatermarkMode,
+    WatermarkStrength,
 };
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -60,11 +63,60 @@ impl From<CliMaskCodec> for MaskCodecType {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliWmMode {
+    Overlay,
+    BurnIn,
+}
+
+impl From<CliWmMode> for WatermarkMode {
+    fn from(v: CliWmMode) -> Self {
+        match v {
+            CliWmMode::Overlay => WatermarkMode::Overlay,
+            CliWmMode::BurnIn => WatermarkMode::BurnIn,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliWmStrength {
+    Light,
+    Medium,
+    Strong,
+}
+
+impl From<CliWmStrength> for WatermarkStrength {
+    fn from(v: CliWmStrength) -> Self {
+        match v {
+            CliWmStrength::Light => WatermarkStrength::Light,
+            CliWmStrength::Medium => WatermarkStrength::Medium,
+            CliWmStrength::Strong => WatermarkStrength::Strong,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliWmDensity {
+    Sparse,
+    Normal,
+    Dense,
+}
+
+impl From<CliWmDensity> for WatermarkDensity {
+    fn from(v: CliWmDensity) -> Self {
+        match v {
+            CliWmDensity::Sparse => WatermarkDensity::Sparse,
+            CliWmDensity::Normal => WatermarkDensity::Normal,
+            CliWmDensity::Dense => WatermarkDensity::Dense,
+        }
+    }
+}
+
 #[derive(Parser)]
 #[command(
     name = "minrasterpdf",
     version,
-    about = "Minimal-size, high-clarity anti-copy raster PDF compressor (Pure Rust + PDFium)"
+    about = "Cross-platform Pure Rust PDF rasterization and anti-copy compression tool"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -92,6 +144,14 @@ enum Commands {
         raster_dpi: u32,
         #[arg(long)]
         watermark: Option<String>,
+        #[arg(long, value_enum, default_value_t = CliWmMode::Overlay)]
+        watermark_mode: CliWmMode,
+        #[arg(long, value_enum, default_value_t = CliWmStrength::Light)]
+        watermark_strength: CliWmStrength,
+        #[arg(long, value_enum, default_value_t = CliWmDensity::Normal)]
+        watermark_density: CliWmDensity,
+        #[arg(long)]
+        password: Option<String>,
         #[arg(long)]
         pages: Option<String>,
         #[arg(long)]
@@ -128,6 +188,17 @@ enum Commands {
         workers: Option<usize>,
         #[arg(long)]
         watermark: Option<String>,
+        #[arg(long, value_enum, default_value_t = CliWmMode::Overlay)]
+        watermark_mode: CliWmMode,
+        #[arg(long, value_enum, default_value_t = CliWmStrength::Light)]
+        watermark_strength: CliWmStrength,
+        #[arg(long, value_enum, default_value_t = CliWmDensity::Normal)]
+        watermark_density: CliWmDensity,
+        #[arg(long)]
+        password: Option<String>,
+        /// Optional path to write a CSV or JSON quality report (.csv or .json)
+        #[arg(long)]
+        report: Option<PathBuf>,
     },
     /// Verify anti-copy protection, bookmarks, and SSIMULACRA2 perceptual quality
     Verify {
@@ -137,6 +208,10 @@ enum Commands {
         pages: Option<String>,
         #[arg(long, default_value_t = 180)]
         dpi: u32,
+        #[arg(long)]
+        password: Option<String>,
+        #[arg(long)]
+        report_csv: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -154,6 +229,14 @@ fn parse_1based_pages(spec: &str) -> Vec<usize> {
         .filter(|&n| n >= 1)
         .map(|n| n - 1)
         .collect()
+}
+
+fn csv_escape(s: &str) -> String {
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
 }
 
 fn collect_pdfs(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
@@ -193,6 +276,10 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
             save_raster,
             raster_dpi,
             watermark,
+            watermark_mode,
+            watermark_strength,
+            watermark_density,
+            password,
             pages,
             drop_bookmarks,
             json,
@@ -204,7 +291,11 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                 save_raster,
                 raster_dpi,
                 watermark,
+                watermark_mode: watermark_mode.into(),
+                watermark_strength: watermark_strength.into(),
+                watermark_density: watermark_density.into(),
                 keep_bookmarks: !drop_bookmarks,
+                password,
                 ..Default::default()
             };
             if let Some(w) = workers {
@@ -242,8 +333,16 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                         fmt_mib(sum.output_bytes)
                     );
                 } else {
-                    println!("Compressed Size : {}", fmt_mib(sum.output_bytes));
+                    println!(
+                        "Compressed Size : {} ({:.1} KB/page)",
+                        fmt_mib(sum.output_bytes),
+                        sum.avg_kb_per_page
+                    );
                 }
+                println!(
+                    "Anti-Copy Check : font_objects={} | extracted_text_chars={}",
+                    sum.font_objects_count, sum.extracted_text_chars
+                );
                 println!("Bookmarks Kept  : {}", sum.bookmarks_preserved);
                 println!("Routes          : {:?}", sum.route_counts);
                 println!("Elapsed Time    : {:.2}s", sum.elapsed_sec);
@@ -281,6 +380,11 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
             mask_codec,
             workers,
             watermark,
+            watermark_mode,
+            watermark_strength,
+            watermark_density,
+            password,
+            report,
         } => {
             let mut pdfs = Vec::new();
             collect_pdfs(&input_dir, &mut pdfs)?;
@@ -294,12 +398,17 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                 preset: preset.into(),
                 mask_codec: mask_codec.into(),
                 watermark,
+                watermark_mode: watermark_mode.into(),
+                watermark_strength: watermark_strength.into(),
+                watermark_density: watermark_density.into(),
+                password,
                 ..Default::default()
             };
             if let Some(w) = workers {
                 cfg.workers = w.max(1);
             }
 
+            let mut summaries = Vec::with_capacity(pdfs.len());
             for (i, src) in pdfs.iter().enumerate() {
                 let rel = src.strip_prefix(&input_dir).unwrap_or(src);
                 let dst = output_dir.join(rel);
@@ -312,6 +421,48 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                     sum.resolved_mode,
                     sum.elapsed_sec
                 );
+                summaries.push(sum);
+            }
+
+            if let Some(rep_path) = report {
+                if let Some(p) = rep_path.parent() {
+                    if !p.as_os_str().is_empty() {
+                        std::fs::create_dir_all(p)?;
+                    }
+                }
+                let is_json = rep_path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.eq_ignore_ascii_case("json"))
+                    .unwrap_or(false);
+                if is_json {
+                    std::fs::write(&rep_path, serde_json::to_string_pretty(&summaries)?)?;
+                } else {
+                    let mut f = File::create(&rep_path)?;
+                    writeln!(
+                        f,
+                        "input_pdf,output_pdf,mode,preset,pages,orig_bytes,output_bytes,avg_kb_per_page,font_objects,extracted_text_chars,bookmarks_preserved,elapsed_sec"
+                    )?;
+                    for s in &summaries {
+                        writeln!(
+                            f,
+                            "{},{},{},{},{},{},{},{:.2},{},{},{},{:.2}",
+                            csv_escape(&s.input_pdf),
+                            csv_escape(&s.output_pdf),
+                            csv_escape(&s.resolved_mode),
+                            csv_escape(&s.preset),
+                            s.pages_processed,
+                            s.orig_bytes,
+                            s.output_bytes,
+                            s.avg_kb_per_page,
+                            s.font_objects_count,
+                            s.extracted_text_chars,
+                            s.bookmarks_preserved,
+                            s.elapsed_sec
+                        )?;
+                    }
+                }
+                println!("Report saved -> {}", rep_path.display());
             }
             Ok(0)
         }
@@ -320,6 +471,8 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
             compressed,
             pages,
             dpi,
+            password,
+            report_csv,
             json,
         } => {
             let p_list: Option<Vec<usize>> = pages.as_deref().map(|s| {
@@ -328,7 +481,26 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                     .filter(|&n| n >= 1)
                     .collect()
             });
-            let rep = verify_compressed_pdf(&orig, &compressed, p_list.as_deref(), dpi)?;
+            let rep = verify_compressed_pdf_with_password(
+                &orig,
+                &compressed,
+                p_list.as_deref(),
+                dpi,
+                password.as_deref(),
+            )?;
+
+            if let Some(csv_p) = report_csv {
+                let mut f = File::create(&csv_p)?;
+                writeln!(f, "page,ssim2,font_objects_count,extracted_text_chars")?;
+                for pr in &rep.page_results {
+                    writeln!(
+                        f,
+                        "{},{:.4},{},{}",
+                        pr.page_1based, pr.ssim2, rep.font_objects_count, rep.extracted_text_chars
+                    )?;
+                }
+            }
+
             if json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
             } else {

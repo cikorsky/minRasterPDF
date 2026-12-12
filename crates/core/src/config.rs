@@ -26,6 +26,44 @@ pub enum MaskCodecType {
     Jbig2,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum WatermarkMode {
+    /// Store 1 shared zero-font transparent watermark XObject reused across all pages (near-zero size overhead).
+    #[default]
+    Overlay,
+    /// Rasterize and permanently burn watermark pixels into the background image of every page.
+    BurnIn,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum WatermarkStrength {
+    #[default]
+    Light,
+    Medium,
+    Strong,
+}
+
+impl WatermarkStrength {
+    pub fn alpha(self) -> f32 {
+        match self {
+            Self::Light => 0.11,
+            Self::Medium => 0.17,
+            Self::Strong => 0.25,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum WatermarkDensity {
+    Sparse,
+    #[default]
+    Normal,
+    Dense,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct PresetProfile {
     pub mask_dpi: u32,
@@ -80,7 +118,12 @@ pub struct CompressConfig {
     pub save_raster: Option<PathBuf>,
     pub raster_dpi: u32,
     pub watermark: Option<String>,
+    pub watermark_mode: WatermarkMode,
+    pub watermark_strength: WatermarkStrength,
+    pub watermark_density: WatermarkDensity,
     pub keep_bookmarks: bool,
+    pub password: Option<String>,
+    pub max_edge_px: u32,
     pub min_jpeg_q: u8,
     pub max_jpeg_q: u8,
     pub max_search_iters: usize,
@@ -99,7 +142,12 @@ impl Default for CompressConfig {
             save_raster: None,
             raster_dpi: 200,
             watermark: None,
+            watermark_mode: WatermarkMode::Overlay,
+            watermark_strength: WatermarkStrength::Light,
+            watermark_density: WatermarkDensity::Normal,
             keep_bookmarks: true,
+            password: None,
+            max_edge_px: 4800,
             min_jpeg_q: 45,
             max_jpeg_q: 94,
             max_search_iters: 5,

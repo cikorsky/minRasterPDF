@@ -355,3 +355,134 @@ fn test_cjk_watermark_rendering() {
         img.save(&out_png).unwrap();
     }
 }
+
+#[test]
+fn test_streaming_overlay_watermark_zero_bloat_and_qpdf_pass() {
+    use minrasterpdf_core::config::{WatermarkDensity, WatermarkMode, WatermarkStrength};
+
+    let dir = tempdir().unwrap();
+    let src = dir.path().join("src.pdf");
+    make_synthetic_vector_pdf(&src);
+
+    let out_no_wm = dir.path().join("no_wm.pdf");
+    let cfg_plain = CompressConfig {
+        mode: ModeType::DocMrc,
+        preset: PresetType::Screen,
+        ..Default::default()
+    };
+    compress_pdf(&src, &out_no_wm, &cfg_plain, None, None, |_| {}).unwrap();
+
+    let out_overlay = dir.path().join("overlay_wm.pdf");
+    let cfg_overlay = CompressConfig {
+        mode: ModeType::DocMrc,
+        preset: PresetType::Screen,
+        watermark: Some("内部资料 禁止复制".into()),
+        watermark_mode: WatermarkMode::Overlay,
+        watermark_strength: WatermarkStrength::Medium,
+        watermark_density: WatermarkDensity::Normal,
+        ..Default::default()
+    };
+    let sum = compress_pdf(&src, &out_overlay, &cfg_overlay, None, None, |_| {}).unwrap();
+    assert_eq!(sum.pages_processed, 2);
+    assert_eq!(sum.font_objects_count, 0);
+    assert_eq!(sum.extracted_text_chars, 0);
+
+    // Overlay mode keeps total watermark overhead small (single shared SMask, not bloating MRC pages).
+    let plain_len = std::fs::metadata(&out_no_wm).unwrap().len();
+    let overlay_len = std::fs::metadata(&out_overlay).unwrap().len();
+    assert!(
+        overlay_len <= plain_len + 80 * 1024,
+        "Overlay watermark bloated output excessively: plain={plain_len}, overlay={overlay_len}"
+    );
+
+    if let Ok(q) = Command::new("qpdf")
+        .arg("--check")
+        .arg(&out_overlay)
+        .output()
+    {
+        assert!(
+            q.status.success(),
+            "qpdf failed on overlay watermark PDF: {}",
+            String::from_utf8_lossy(&q.stderr)
+        );
+    }
+    let rep = verify_compressed_pdf(&src, &out_overlay, None, 120).unwrap();
+    assert_eq!(rep.font_objects_count, 0);
+    assert_eq!(rep.extracted_text_chars, 0);
+}
+
+#[test]
+fn test_atomic_write_cancel_preserves_existing_output() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    let dir = tempdir().unwrap();
+    let src = dir.path().join("src.pdf");
+    make_synthetic_vector_pdf(&src);
+
+    let out_existing = dir.path().join("existing.pdf");
+    std::fs::write(&out_existing, b"EXISTING_VALID_SENTINEL").unwrap();
+
+    let cancel = Arc::new(AtomicBool::new(true));
+    let cfg = CompressConfig::default();
+    let err = compress_pdf(&src, &out_existing, &cfg, None, Some(cancel), |_| {}).unwrap_err();
+    assert_eq!(err.code(), "CANCELLED");
+
+    // Existing file must remain untouched when cancelled, and no stray .tmp files left.
+    assert_eq!(
+        std::fs::read(&out_existing).unwrap(),
+        b"EXISTING_VALID_SENTINEL"
+    );
+    let stray_tmp: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".minraster.tmp"))
+        .collect();
+    assert!(stray_tmp.is_empty(), "Stray temp files left: {stray_tmp:?}");
+}
+
+#[test]
+fn test_max_edge_px_guard_for_oversized_page() {
+    let dir = tempdir().unwrap();
+    let src = dir.path().join("huge.pdf");
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let content_id = doc.add_object(Stream::new(
+        lopdf::Dictionary::new(),
+        b"0.2 0.4 0.8 rg 100 100 500 500 re f\n".to_vec(),
+    ));
+    // Giant A0-like engineering page: 2880pt x 2880pt (~1000mm x 1000mm)
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => Object::Reference(pages_id),
+        "MediaBox" => vec![0.0.into(), 0.0.into(), Object::Real(2880.0), Object::Real(2880.0)],
+        "Resources" => lopdf::Dictionary::new(),
+        "Contents" => Object::Reference(content_id),
+    });
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Count" => 1i64,
+            "Kids" => vec![Object::Reference(page_id)],
+        }),
+    );
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => Object::Reference(pages_id),
+    });
+    doc.trailer.set("Root", Object::Reference(catalog_id));
+    doc.save(&src).unwrap();
+
+    let pdfium = minrasterpdf_core::renderer::create_pdfium().unwrap();
+    let _guard = minrasterpdf_core::lock_pdfium();
+    let loaded = pdfium.load_pdf_from_file(&src, None).unwrap();
+    let (rgb, _, _) =
+        minrasterpdf_core::renderer::render_page_rgb_bounded(&loaded, 0, 250, 1200).unwrap();
+    assert!(
+        rgb.width <= 1200 && rgb.height <= 1200,
+        "Edge guard failed: {}x{}",
+        rgb.width,
+        rgb.height
+    );
+}

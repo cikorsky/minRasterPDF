@@ -33,6 +33,9 @@ pub fn run() {
             commands::start_batch_compress,
             commands::cancel_compression,
             commands::render_compare_pair,
+            commands::render_compare_pair_bin,
+            commands::open_output_file,
+            commands::save_report_file,
         ])
         .on_window_event(|window, event| {
             if matches!(

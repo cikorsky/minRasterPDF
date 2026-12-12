@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
 use rayon::prelude::*;
@@ -9,14 +9,19 @@ use serde::Serialize;
 
 use crate::adaptive::{encode_adaptive_page, AdaptivePageEncoded, AdaptiveStream};
 use crate::classifier::{classify_doc_page, resolve_document_mode, DocPageClass, ResolvedMode};
-use crate::config::{CompressConfig, RgbBuf};
+use crate::config::{CompressConfig, RgbBuf, WatermarkMode};
 use crate::encoders::{encode_jpeg, Subsampling};
 use crate::error::{CoreError, Result};
 use crate::morph::resize_rgb;
 use crate::mrc::encode_mrc_page;
-use crate::pdf_builder::{build_pdf_from_payloads, PageBody, PagePayload, RouteKind};
-use crate::renderer::{create_pdfium, extract_toc_from_doc, inspect_pdf_meta, render_page_rgb};
-use crate::watermark::apply_watermark;
+use crate::pdf_builder::{PageBody, PagePayload, RouteKind, StreamingPdfWriter};
+use crate::renderer::{
+    create_pdfium, inspect_pdf_meta_with_password, load_pdf_checked, lock_pdfium,
+    render_page_rgb_bounded,
+};
+use crate::watermark::{
+    apply_watermark_with_options, build_watermark_overlay_asset, WatermarkOptions,
+};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ProgressEvent {
@@ -38,6 +43,10 @@ pub struct CompressionSummary {
     pub orig_bytes: u64,
     pub raster_bytes: Option<u64>,
     pub output_bytes: u64,
+    pub avg_kb_per_page: f64,
+    pub is_vector_source: bool,
+    pub font_objects_count: usize,
+    pub extracted_text_chars: usize,
     pub bookmarks_preserved: usize,
     pub route_counts: BTreeMap<String, usize>,
     pub elapsed_sec: f64,
@@ -130,8 +139,17 @@ fn process_rendered_page(
 ) -> Result<(PagePayload, Option<PagePayload>)> {
     let profile = cfg.preset.profile();
     let mut rgb = task.rgb;
-    if let Some(wm) = &cfg.watermark {
-        apply_watermark(&mut rgb, wm);
+    if cfg.watermark_mode == WatermarkMode::BurnIn {
+        if let Some(wm) = &cfg.watermark {
+            apply_watermark_with_options(
+                &mut rgb,
+                &WatermarkOptions {
+                    text: wm,
+                    strength: cfg.watermark_strength,
+                    density: cfg.watermark_density,
+                },
+            );
+        }
     }
 
     let render_dpi = match resolved_mode {
@@ -221,7 +239,8 @@ fn process_rendered_page(
     Ok((compressed, raster_payload))
 }
 
-/// Compress a PDF using single-threaded batched PDFium rendering + Rayon parallel encoding.
+/// Compress a PDF using bounded producer-consumer PDFium rendering, Rayon encoding,
+/// zero-copy streaming PDF assembly, and atomic staging rename.
 pub fn compress_pdf<F>(
     input_pdf: &Path,
     output_pdf: &Path,
@@ -236,13 +255,44 @@ where
     validate_io_paths(input_pdf, output_pdf)?;
     let t0 = Instant::now();
     let pdfium = create_pdfium()?;
-    let meta = inspect_pdf_meta(pdfium, input_pdf)?;
+
+    let (meta, toc_items, overlay_asset) = {
+        let _guard = lock_pdfium();
+        let meta = inspect_pdf_meta_with_password(pdfium, input_pdf, cfg.password.as_deref())?;
+        let toc_items = if cfg.keep_bookmarks {
+            meta.toc.clone()
+        } else {
+            Vec::new()
+        };
+
+        let overlay = if cfg.watermark_mode == WatermarkMode::Overlay {
+            if let Some(wm) = cfg.watermark.as_deref() {
+                let doc = load_pdf_checked(pdfium, input_pdf, cfg.password.as_deref())?;
+                let (rw, rh) = doc
+                    .pages()
+                    .get(0)
+                    .map(|p| (p.width().value, p.height().value))
+                    .unwrap_or((595.0, 842.0));
+                build_watermark_overlay_asset(
+                    rw,
+                    rh,
+                    &WatermarkOptions {
+                        text: wm,
+                        strength: cfg.watermark_strength,
+                        density: cfg.watermark_density,
+                    },
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        (meta, toc_items, overlay)
+    };
+
     let resolved_mode = resolve_document_mode(cfg.mode, meta.sample_landscape_ratio);
-
-    let doc = pdfium
-        .load_pdf_from_file(input_pdf, None)
-        .map_err(|e| CoreError::Pdfium(format!("{e}")))?;
-
     let indices: Vec<usize> = match page_indices {
         Some(list) => list
             .iter()
@@ -252,9 +302,8 @@ where
         None => (0..meta.page_count).collect(),
     };
     let total = indices.len();
-
-    let toc_items = if cfg.keep_bookmarks && total == meta.page_count {
-        extract_toc_from_doc(&doc)
+    let active_toc = if total == meta.page_count {
+        toc_items
     } else {
         Vec::new()
     };
@@ -269,59 +318,108 @@ where
         .build()
         .map_err(|e| CoreError::Encode(format!("rayon pool: {e}")))?;
 
-    let batch_size = (cfg.workers.max(1) * 2).max(4);
-    let mut payloads = Vec::with_capacity(total);
-    let mut raster_payloads = Vec::new();
+    let mut comp_writer = StreamingPdfWriter::create(output_pdf, overlay_asset.as_ref())?;
+    let mut raster_writer = match &cfg.save_raster {
+        Some(r_path) => Some(StreamingPdfWriter::create(r_path, overlay_asset.as_ref())?),
+        None => None,
+    };
+
     let mut route_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut completed = 0usize;
+    let queue_cap = (cfg.workers + 2).max(4);
+    let max_batch = cfg.workers.max(1);
+    let max_edge_px = cfg.max_edge_px;
+    let password = cfg.password.clone();
 
-    for chunk in indices.chunks(batch_size) {
-        if let Some(flag) = &cancel_flag {
-            if flag.load(Ordering::Relaxed) {
-                return Err(CoreError::Cancelled);
+    let (tx, rx) = mpsc::sync_channel::<Result<RenderedTask>>(queue_cap);
+    let cancel_prod = cancel_flag.clone();
+
+    std::thread::scope(|scope| -> Result<()> {
+        let tx_handle = scope.spawn(move || {
+            let _guard = lock_pdfium();
+            let doc = match load_pdf_checked(pdfium, input_pdf, password.as_deref()) {
+                Ok(d) => d,
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    return;
+                }
+            };
+            for &p_idx in &indices {
+                if let Some(flag) = &cancel_prod {
+                    if flag.load(Ordering::Relaxed) {
+                        let _ = tx.send(Err(CoreError::Cancelled));
+                        return;
+                    }
+                }
+                let rendered = render_page_rgb_bounded(&doc, p_idx, render_dpi, max_edge_px).map(
+                    |(rgb, w_pt, h_pt)| RenderedTask {
+                        page_index: p_idx,
+                        width_pt: w_pt,
+                        height_pt: h_pt,
+                        rgb,
+                    },
+                );
+                if tx.send(rendered).is_err() {
+                    return;
+                }
             }
-        }
-
-        // 1. Render batch sequentially on PDFium thread (keeps PDFium 100% thread-safe and memory bounded)
-        let mut rendered = Vec::with_capacity(chunk.len());
-        for &p_idx in chunk {
-            let (rgb, w_pt, h_pt) = render_page_rgb(&doc, p_idx, render_dpi)?;
-            rendered.push(RenderedTask {
-                page_index: p_idx,
-                width_pt: w_pt,
-                height_pt: h_pt,
-                rgb,
-            });
-        }
-
-        // 2. Encode batch in parallel across Rayon workers
-        let encoded_batch: Vec<Result<(PagePayload, Option<PagePayload>)>> = pool.install(|| {
-            rendered
-                .into_par_iter()
-                .map(|task| process_rendered_page(task, resolved_mode, cfg))
-                .collect()
         });
 
-        for item in encoded_batch {
-            let (comp_p, rast_p) = item?;
-            let page_num = comp_p.page_index + 1;
-            let route_lbl = comp_p.route.label().to_string();
-            let p_bytes = comp_p.total_bytes();
-            *route_counts.entry(route_lbl.clone()).or_insert(0) += 1;
-            payloads.push(comp_p);
-            if let Some(rp) = rast_p {
-                raster_payloads.push(rp);
+        loop {
+            if let Some(flag) = &cancel_flag {
+                if flag.load(Ordering::Relaxed) {
+                    drop(rx);
+                    let _ = tx_handle.join();
+                    return Err(CoreError::Cancelled);
+                }
             }
-            on_progress(ProgressEvent {
-                completed: payloads.len(),
-                total,
-                page_number: page_num,
-                route: route_lbl,
-                page_bytes: p_bytes,
-            });
-        }
-    }
 
-    drop(doc);
+            let Ok(first) = rx.recv() else {
+                break;
+            };
+            let mut batch = Vec::with_capacity(max_batch);
+            batch.push(first?);
+            while batch.len() < max_batch {
+                match rx.try_recv() {
+                    Ok(item) => batch.push(item?),
+                    Err(_) => break,
+                }
+            }
+
+            let encoded_batch: Vec<Result<(PagePayload, Option<PagePayload>)>> =
+                pool.install(|| {
+                    batch
+                        .into_par_iter()
+                        .map(|task| process_rendered_page(task, resolved_mode, cfg))
+                        .collect()
+                });
+
+            for item in encoded_batch {
+                let (comp_p, rast_p) = item?;
+                let page_num = comp_p.page_index + 1;
+                let route_lbl = comp_p.route.label().to_string();
+                let p_bytes = comp_p.total_bytes();
+                *route_counts.entry(route_lbl.clone()).or_insert(0) += 1;
+
+                comp_writer.write_page(comp_p)?;
+                if let (Some(rw), Some(rp)) = (raster_writer.as_mut(), rast_p) {
+                    rw.write_page(rp)?;
+                }
+
+                completed += 1;
+                on_progress(ProgressEvent {
+                    completed,
+                    total,
+                    page_number: page_num,
+                    route: route_lbl,
+                    page_bytes: p_bytes,
+                });
+            }
+        }
+
+        let _ = tx_handle.join();
+        Ok(())
+    })?;
 
     if let Some(flag) = &cancel_flag {
         if flag.load(Ordering::Relaxed) {
@@ -329,16 +427,20 @@ where
         }
     }
 
-    let bm_count = build_pdf_from_payloads(&payloads, output_pdf, &toc_items)?;
-
+    let bm_count = comp_writer.finish(&active_toc)?;
     let mut raster_bytes = None;
-    if let Some(r_path) = &cfg.save_raster {
-        build_pdf_from_payloads(&raster_payloads, r_path, &toc_items)?;
+    if let (Some(rw), Some(r_path)) = (raster_writer, &cfg.save_raster) {
+        rw.finish(&active_toc)?;
         raster_bytes = Some(std::fs::metadata(r_path)?.len());
     }
 
     let orig_bytes = std::fs::metadata(input_pdf)?.len();
     let output_bytes = std::fs::metadata(output_pdf)?.len();
+    let avg_kb_per_page = if completed > 0 {
+        (output_bytes as f64 / 1024.0) / (completed as f64)
+    } else {
+        0.0
+    };
 
     Ok(CompressionSummary {
         input_pdf: input_pdf.display().to_string(),
@@ -349,10 +451,14 @@ where
             ResolvedMode::PptAdaptive => "ppt-adaptive".to_string(),
         },
         preset: format!("{:?}", cfg.preset).to_lowercase(),
-        pages_processed: payloads.len(),
+        pages_processed: completed,
         orig_bytes,
         raster_bytes,
         output_bytes,
+        avg_kb_per_page,
+        is_vector_source: meta.is_vector_source,
+        font_objects_count: 0,
+        extracted_text_chars: 0,
         bookmarks_preserved: bm_count,
         route_counts,
         elapsed_sec: t0.elapsed().as_secs_f64(),
@@ -370,24 +476,23 @@ pub fn rasterize_pdf(
 ) -> Result<(usize, u64)> {
     validate_io_paths(input_pdf, output_pdf)?;
     let pdfium = create_pdfium()?;
-    let doc = pdfium
-        .load_pdf_from_file(input_pdf, None)
-        .map_err(|e| CoreError::Pdfium(format!("{e}")))?;
+    let _guard = lock_pdfium();
+    let doc = load_pdf_checked(pdfium, input_pdf, None)?;
     let n = doc.pages().len() as usize;
     let toc = if keep_bookmarks {
-        extract_toc_from_doc(&doc)
+        crate::renderer::extract_toc_with_fallback(&doc, input_pdf, None)
     } else {
         Vec::new()
     };
 
-    let mut payloads = Vec::with_capacity(n);
+    let mut writer = StreamingPdfWriter::create(output_pdf, None)?;
     for idx in 0..n {
-        let (mut rgb, w_pt, h_pt) = render_page_rgb(&doc, idx, dpi)?;
+        let (mut rgb, w_pt, h_pt) = render_page_rgb_bounded(&doc, idx, dpi, 4800)?;
         if let Some(wm) = watermark {
-            apply_watermark(&mut rgb, wm);
+            crate::watermark::apply_watermark(&mut rgb, wm);
         }
         let jpg = encode_jpeg(&rgb, quality, Subsampling::Yuv444)?;
-        payloads.push(PagePayload {
+        writer.write_page(PagePayload {
             page_index: idx,
             width_pt: w_pt,
             height_pt: h_pt,
@@ -404,19 +509,38 @@ pub fn rasterize_pdf(
                     ssim: 95.0,
                 }),
             }),
-        });
+        })?;
     }
-    build_pdf_from_payloads(&payloads, output_pdf, &toc)?;
+    writer.finish(&toc)?;
     Ok((n, std::fs::metadata(output_pdf)?.len()))
 }
 
 /// Suggest output path next to input PDF (`foo.pdf` -> `foo_minraster.pdf`).
 pub fn default_output_path(input: &Path, out_dir: Option<&Path>) -> PathBuf {
+    default_output_path_with_suffix(input, out_dir, "_minraster")
+}
+
+/// Suggest output path with a custom sanitized filename suffix.
+pub fn default_output_path_with_suffix(
+    input: &Path,
+    out_dir: Option<&Path>,
+    suffix: &str,
+) -> PathBuf {
     let stem = input
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("output");
-    let fname = format!("{stem}_minraster.pdf");
+    let clean_suffix: String = suffix
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .collect();
+    let effective_suffix = if clean_suffix.is_empty() {
+        "_minraster"
+    } else {
+        clean_suffix.as_str()
+    };
+    let fname = format!("{stem}{effective_suffix}.pdf");
     match out_dir {
         Some(d) => d.join(fname),
         None => input.with_file_name(fname),

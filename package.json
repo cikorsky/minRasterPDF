@@ -1,7 +1,7 @@
 {
   "name": "minrasterpdf-desktop",
   "private": true,
-  "version": "0.2.1",
+  "version": "0.4.0",
   "description": "Cross-platform Pure Rust PDF rasterization and anti-copy compression desktop app (Tauri v2)",
   "license": "Apache-2.0",
   "repository": {

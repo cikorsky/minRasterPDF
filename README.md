@@ -31,9 +31,9 @@ Conventional "print-to-image PDF" tools often bloat a 18 MiB report to 250+ MiB 
 
 ![minRasterPDF System Architecture](docs/assets/architecture.png)
 
-- **Desktop GUI (`src/` & `src-tauri/`) & CLI (`crates/cli/`)**: Horizontal 3-module Tauri v2 + React 19 workbench (supports PDF/folder drag-and-drop, viewport-safe long filename tooltips, per-row source folder reveal, and an interactive **1:1 Fit / 100% / 200% Split Compare** modal) paired with a `2.5 MB` single-binary CLI.
-- **Orchestration & Safety Gate (`crates/core/src/pipeline.rs`, `src-tauri/src/commands.rs`)**: Automatically detects layout orientation (`doc-mrc` vs `ppt-adaptive`), extracts UTF-16BE outlines, burns optional CJK/ASCII diagonal watermarks via `ab_glyph`, and strictly blocks overwriting source PDFs (`UNSAFE_OUTPUT_PATH`).
-- **Dual-Route Engines (`crates/core/`)**: Combines `pdfium-render` (rendering with annotations & form seals enabled), pure-Rust O(N) morphology & Voronoi background extension (`morph.rs`), `fax` CCITT4 / `flate2` 1-bit masks, `mozjpeg` + in-memory `ssimulacra2` search, `quantette` palette encoding, and zero-font `lopdf` PDF assembly.
+- **Desktop GUI (`src/` & `src-tauri/`) & CLI (`crates/cli/`)**: Horizontal 3-module Tauri v2 + React 19 workbench (PDF/folder drag-and-drop, persistent user settings, per-row route overrides, in-memory password unlock, live watermark canvas preview, CSV/JSON audit report export, and an interactive **1:1 Binary-IPC Split Compare** modal with real anti-copy font/text checks, keyboard shortcuts, and bookmark jump) paired with a single-binary CLI.
+- **Orchestration & Safety Gate (`crates/core/src/pipeline.rs`, `src-tauri/src/commands.rs`)**: Process-wide PDFium mutex (`lock_pdfium`) + async IPC, bounded producer-consumer render/encode pipeline, zero-copy `StreamingPdfWriter` with atomic `.tmp -> rename` promotion, UTF-16BE + `NamedDestination` outline resolution, `max_edge_px` oversize guard, and hard `UNSAFE_OUTPUT_PATH` overwrite prevention.
+- **Dual-Route Engines (`crates/core/`)**: Combines `pdfium-render` (annotations & seals enabled), pure-Rust O(N) morphology & Voronoi extension (`morph.rs`), `fax` CCITT4 / `flate2` 1-bit masks, `mozjpeg` + in-memory `ssimulacra2` search, `quantette` palette encoding, and dual-mode `ab_glyph` watermarks (zero-bloat shared `Overlay` SMask vs `BurnIn`).
 
 ## Technical Implementation Route
 
@@ -107,10 +107,10 @@ cargo build --release -p minrasterpdf-cli
 
 | Subcommand | Purpose | Key Options |
 | --- | --- | --- |
-| `compress` | Compress a single PDF via MRC or Adaptive route | `--mode`, `--preset`, `--mask-codec`, `--watermark`, `--pages`, `--save-raster`, `--drop-bookmarks`, `--json` |
+| `compress` | Compress a single PDF via MRC or Adaptive route | `--mode`, `--preset`, `--mask-codec`, `--watermark`, `--watermark-mode`, `--watermark-strength`, `--watermark-density`, `--password`, `--pages`, `--save-raster`, `--drop-bookmarks`, `--json` |
 | `rasterize` | Export a standard fixed-DPI JPEG baseline PDF | `--dpi`, `--quality`, `--watermark`, `--drop-bookmarks` |
-| `batch` | Recursively compress all PDFs in a folder | `--output-dir`, `--mode`, `--preset`, `--mask-codec`, `--workers`, `--watermark` |
-| `verify` | Audit zero fonts, zero text, outlines, and SSIMULACRA2 | `--pages`, `--dpi`, `--json` |
+| `batch` | Recursively compress all PDFs in a folder | `--output-dir`, `--mode`, `--preset`, `--mask-codec`, `--workers`, `--watermark`, `--watermark-mode`, `--watermark-strength`, `--watermark-density`, `--password`, `--report` |
+| `verify` | Audit zero fonts, zero text, outlines, and SSIMULACRA2 | `--pages`, `--dpi`, `--password`, `--report-csv`, `--json` |
 | `doctor` | Inspect PDFium path, external `jbig2`, and CPU threads | — |
 
 ## Troubleshooting
@@ -124,9 +124,9 @@ cargo build --release -p minrasterpdf-cli
 - **100% Local Offline Processing**: All PDF rendering, compression, watermarking, and visual comparisons run strictly on your device. No document data is ever sent to any external server.
 - **Permissive Apache-2.0 Stack**: Licensed under [Apache License 2.0](LICENSE) with zero GPL/AGPL dependencies (`pdfium-render` MIT/Apache-2.0, `lopdf` MIT, `mozjpeg` IJG, `ssimulacra2` BSD-2-Clause, `quantette` MIT/Apache-2.0, `fax` MIT, `ab_glyph` Apache-2.0).
 
-## Development & Contributing
+## Development, Packaging & Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md), [CHANGELOG.md](CHANGELOG.md), and package distribution templates under `docs/packaging/` (Homebrew Cask & Windows Winget).
 
 ```bash
 cargo fmt --all -- --check

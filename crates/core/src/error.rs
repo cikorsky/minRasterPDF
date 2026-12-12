@@ -7,6 +7,9 @@ pub enum CoreError {
     #[error("PDFium dynamic library not found: {0}")]
     PdfiumNotFound(String),
 
+    #[error("Password required or incorrect password for PDF: {0}")]
+    PasswordRequired(String),
+
     #[error("PDFium error: {0}")]
     Pdfium(String),
 
@@ -39,6 +42,7 @@ impl CoreError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::PdfiumNotFound(_) => "PDFIUM_NOT_FOUND",
+            Self::PasswordRequired(_) => "PASSWORD_REQUIRED",
             Self::Pdfium(_) => "PDFIUM_ERROR",
             Self::InvalidPath(_) => "INVALID_PATH",
             Self::UnsafeOutputPath(_) => "UNSAFE_OUTPUT_PATH",

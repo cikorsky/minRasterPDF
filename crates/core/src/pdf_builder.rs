@@ -1,12 +1,16 @@
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use lopdf::{dictionary, Document, Object, ObjectId, Stream, StringFormat};
+use flate2::{write::ZlibEncoder, Compression};
 
-use crate::adaptive::{AdaptivePageEncoded, AdaptiveStream};
+use crate::adaptive::AdaptiveStream;
 use crate::config::TocItem;
 use crate::encoders::{MaskResult, ResolvedMaskCodec};
 use crate::error::{CoreError, Result};
-use crate::mrc::MrcPageEncoded;
+use crate::watermark::WatermarkOverlayAsset;
 
 #[derive(Debug, Clone)]
 pub enum RouteKind {
@@ -31,8 +35,8 @@ impl RouteKind {
 
 #[derive(Debug, Clone)]
 pub enum PageBody {
-    Mrc(MrcPageEncoded),
-    Adaptive(AdaptivePageEncoded),
+    Mrc(crate::mrc::MrcPageEncoded),
+    Adaptive(crate::adaptive::AdaptivePageEncoded),
 }
 
 #[derive(Debug, Clone)]
@@ -53,108 +57,42 @@ impl PagePayload {
     }
 }
 
-fn precompressed_stream(dict: lopdf::Dictionary, data: Vec<u8>) -> Stream {
-    let mut s = Stream::new(dict, data);
-    s.allows_compression = false;
-    s
-}
-
-fn make_jpeg_xobject(doc: &mut Document, data: Vec<u8>, w: u32, h: u32) -> ObjectId {
-    let dict = dictionary! {
-        "Type" => "XObject",
-        "Subtype" => "Image",
-        "Width" => w as i64,
-        "Height" => h as i64,
-        "ColorSpace" => "DeviceRGB",
-        "BitsPerComponent" => 8i64,
-        "Filter" => "DCTDecode",
-    };
-    doc.add_object(precompressed_stream(dict, data))
-}
-
-fn make_mask_xobject(doc: &mut Document, mask: &MaskResult) -> ObjectId {
-    let mut dict = dictionary! {
-        "Type" => "XObject",
-        "Subtype" => "Image",
-        "Width" => mask.width as i64,
-        "Height" => mask.height as i64,
-        "ImageMask" => true,
-        "BitsPerComponent" => 1i64,
-        "Decode" => vec![Object::Integer(mask.decode_array[0]), Object::Integer(mask.decode_array[1])],
-    };
-
-    match mask.codec {
-        ResolvedMaskCodec::Jbig2 => {
-            dict.set("Filter", Object::Name(b"JBIG2Decode".to_vec()));
-        }
-        ResolvedMaskCodec::Ccitt4 => {
-            dict.set("Filter", Object::Name(b"CCITTFaxDecode".to_vec()));
-            dict.set(
-                "DecodeParms",
-                dictionary! {
-                    "K" => -1i64,
-                    "Columns" => mask.width as i64,
-                    "Rows" => mask.height as i64,
-                    "BlackIs1" => mask.black_is_1.unwrap_or(true),
-                    "EndOfBlock" => true,
-                },
-            );
-        }
-        ResolvedMaskCodec::Flate => {
-            dict.set("Filter", Object::Name(b"FlateDecode".to_vec()));
-        }
-    }
-
-    doc.add_object(precompressed_stream(dict, mask.data.clone()))
-}
-
-fn make_indexed_xobject(doc: &mut Document, idx: &crate::encoders::IndexedResult) -> ObjectId {
-    let mut pal_stream = Stream::new(lopdf::Dictionary::new(), idx.palette.clone());
-    let _ = pal_stream.compress();
-    let pal_id = doc.add_object(pal_stream);
-
-    let mut dict = dictionary! {
-        "Type" => "XObject",
-        "Subtype" => "Image",
-        "Width" => idx.width as i64,
-        "Height" => idx.height as i64,
-        "BitsPerComponent" => 8i64,
-        "ColorSpace" => vec![
-            Object::Name(b"Indexed".to_vec()),
-            Object::Name(b"DeviceRGB".to_vec()),
-            Object::Integer((idx.num_colors.saturating_sub(1)) as i64),
-            Object::Reference(pal_id),
-        ],
-        "Filter" => "FlateDecode",
-    };
-
-    if idx.predictor != 1 {
-        dict.set(
-            "DecodeParms",
-            dictionary! {
-                "Predictor" => idx.predictor as i64,
-                "Colors" => 1i64,
-                "BitsPerComponent" => 8i64,
-                "Columns" => idx.width as i64,
-            },
-        );
-    }
-
-    doc.add_object(precompressed_stream(dict, idx.flate_data.clone()))
-}
-
-fn encode_pdf_text_string(s: &str) -> Object {
+fn format_pdf_string(s: &str) -> String {
     if s.is_ascii() {
-        Object::String(s.as_bytes().to_vec(), StringFormat::Literal)
-    } else {
-        let mut bytes = Vec::with_capacity(2 + s.len() * 2);
-        bytes.push(0xFE);
-        bytes.push(0xFF);
-        for u in s.encode_utf16() {
-            bytes.extend_from_slice(&u.to_be_bytes());
+        let mut out = String::with_capacity(s.len() + 2);
+        out.push('(');
+        for ch in s.chars() {
+            match ch {
+                '(' | ')' | '\\' => {
+                    out.push('\\');
+                    out.push(ch);
+                }
+                '\r' => out.push_str("\\r"),
+                '\n' => out.push_str("\\n"),
+                _ => out.push(ch),
+            }
         }
-        Object::String(bytes, StringFormat::Literal)
+        out.push(')');
+        out
+    } else {
+        // UTF-16BE hex string avoids any binary byte escaping issues.
+        let mut out = String::with_capacity(6 + s.len() * 4);
+        out.push_str("<FEFF");
+        for u in s.encode_utf16() {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{u:04X}");
+        }
+        out.push('>');
+        out
     }
+}
+
+fn deflate_bytes(raw: &[u8]) -> Result<Vec<u8>> {
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(raw)
+        .map_err(|e| CoreError::PdfBuild(format!("flate stream: {e}")))?;
+    enc.finish()
+        .map_err(|e| CoreError::PdfBuild(format!("flate finish: {e}")))
 }
 
 struct OutlineNode {
@@ -165,8 +103,7 @@ struct OutlineNode {
 
 fn build_outline_forest(items: &[TocItem]) -> Vec<OutlineNode> {
     let mut roots: Vec<OutlineNode> = Vec::new();
-    // Recursive insertion via path stack of indices
-    let mut stack: Vec<(usize, usize)> = Vec::new(); // (level, child_idx_at_depth)
+    let mut stack: Vec<(usize, usize)> = Vec::new();
 
     fn push_at_path(
         roots: &mut Vec<OutlineNode>,
@@ -202,48 +139,382 @@ fn build_outline_forest(items: &[TocItem]) -> Vec<OutlineNode> {
     roots
 }
 
-fn write_outline_siblings(
-    doc: &mut Document,
-    nodes: &[OutlineNode],
-    parent_id: ObjectId,
-    page_ids: &[ObjectId],
-) -> (Option<ObjectId>, Option<ObjectId>, usize) {
-    if nodes.is_empty() {
-        return (None, None, 0);
-    }
+fn make_temp_output_path(out_path: &Path) -> PathBuf {
+    let parent = out_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stem = out_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("output");
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    parent.join(format!(".{stem}.{pid}.{nanos}.minraster.tmp"))
+}
 
-    // Reserve ObjectIds for siblings first so /Prev and /Next can link cleanly
-    let ids: Vec<ObjectId> = (0..nodes.len()).map(|_| doc.new_object_id()).collect();
-    let mut total_visible = 0usize;
+struct SharedWatermarkIds {
+    gs_id: u32,
+    img_id: u32,
+}
 
-    for (i, node) in nodes.iter().enumerate() {
-        let my_id = ids[i];
-        let (first_child, last_child, desc_count) =
-            write_outline_siblings(doc, &node.children, my_id, page_ids);
-        total_visible += 1 + desc_count;
+/// Zero-copy streaming PDF 1.5 writer that writes directly to a staging `.tmp` file
+/// and promotes atomically via `rename` on completion (never leaving partial files).
+pub struct StreamingPdfWriter {
+    writer: Option<BufWriter<File>>,
+    tmp_path: PathBuf,
+    out_path: PathBuf,
+    pos: u64,
+    next_id: u32,
+    offsets: BTreeMap<u32, u64>,
+    page_ids: Vec<(usize, u32)>,
+    wm_ids: Option<SharedWatermarkIds>,
+    committed: bool,
+}
 
-        let target_page = page_ids[node.page_index.min(page_ids.len() - 1)];
-        let mut dict = dictionary! {
-            "Title" => encode_pdf_text_string(&node.title),
-            "Parent" => Object::Reference(parent_id),
-            "Dest" => vec![Object::Reference(target_page), Object::Name(b"Fit".to_vec())],
+impl StreamingPdfWriter {
+    pub fn create(
+        out_path: &Path,
+        watermark_overlay: Option<&WatermarkOverlayAsset>,
+    ) -> Result<Self> {
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+
+        let tmp_path = make_temp_output_path(out_path);
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        let mut buf = BufWriter::with_capacity(256 * 1024, file);
+
+        let header = b"%PDF-1.5\n%\xE2\xE3\xCF\xD3\n";
+        buf.write_all(header)?;
+
+        let mut this = Self {
+            writer: Some(buf),
+            tmp_path,
+            out_path: out_path.to_path_buf(),
+            pos: header.len() as u64,
+            // ID 1 = Catalog, ID 2 = Pages, IDs >= 3 allocated sequentially
+            next_id: 3,
+            offsets: BTreeMap::new(),
+            page_ids: Vec::new(),
+            wm_ids: None,
+            committed: false,
         };
-        if i > 0 {
-            dict.set("Prev", Object::Reference(ids[i - 1]));
-        }
-        if i + 1 < ids.len() {
-            dict.set("Next", Object::Reference(ids[i + 1]));
-        }
-        if let (Some(fc), Some(lc)) = (first_child, last_child) {
-            dict.set("First", Object::Reference(fc));
-            dict.set("Last", Object::Reference(lc));
-            dict.set("Count", Object::Integer(desc_count as i64));
+
+        if let Some(wm) = watermark_overlay {
+            let gs_id = this.alloc_id();
+            let gs_body = format!(
+                "<< /Type /ExtGState /ca {:.3} /CA {:.3} >>",
+                wm.alpha, wm.alpha
+            );
+            this.write_raw_object(gs_id, gs_body.as_bytes())?;
+
+            let smask_id = this.alloc_id();
+            let smask_dict = format!(
+                "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>",
+                wm.width,
+                wm.height,
+                wm.smask_flate.len()
+            );
+            this.write_stream_object(smask_id, &smask_dict, &wm.smask_flate)?;
+
+            let img_id = this.alloc_id();
+            let img_dict = format!(
+                "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /SMask {} 0 R /Interpolate true /Length 1 >>",
+                smask_id
+            );
+            this.write_stream_object(img_id, &img_dict, &[132u8])?;
+
+            this.wm_ids = Some(SharedWatermarkIds { gs_id, img_id });
         }
 
-        doc.objects.insert(my_id, Object::Dictionary(dict));
+        Ok(this)
     }
 
-    (Some(ids[0]), Some(*ids.last().unwrap()), total_visible)
+    fn alloc_id(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        let w = self
+            .writer
+            .as_mut()
+            .ok_or_else(|| CoreError::PdfBuild("writer closed".into()))?;
+        w.write_all(bytes)?;
+        self.pos += bytes.len() as u64;
+        Ok(())
+    }
+
+    fn write_raw_object(&mut self, id: u32, body: &[u8]) -> Result<()> {
+        self.offsets.insert(id, self.pos);
+        let head = format!("{id} 0 obj\n");
+        self.write_bytes(head.as_bytes())?;
+        self.write_bytes(body)?;
+        self.write_bytes(b"\nendobj\n")?;
+        Ok(())
+    }
+
+    fn write_stream_object(&mut self, id: u32, dict: &str, data: &[u8]) -> Result<()> {
+        self.offsets.insert(id, self.pos);
+        let head = format!("{id} 0 obj\n{dict}\nstream\n");
+        self.write_bytes(head.as_bytes())?;
+        self.write_bytes(data)?;
+        self.write_bytes(b"\nendstream\nendobj\n")?;
+        Ok(())
+    }
+
+    fn write_jpeg_xobject(&mut self, data: &[u8], w: u32, h: u32) -> Result<u32> {
+        let id = self.alloc_id();
+        let dict = format!(
+            "<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>",
+            data.len()
+        );
+        self.write_stream_object(id, &dict, data)?;
+        Ok(id)
+    }
+
+    fn write_mask_xobject(&mut self, mask: &MaskResult) -> Result<u32> {
+        let id = self.alloc_id();
+        let decode0 = mask.decode_array[0];
+        let decode1 = mask.decode_array[1];
+        let dict = match mask.codec {
+            ResolvedMaskCodec::Jbig2 => format!(
+                "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ImageMask true /BitsPerComponent 1 /Decode [{decode0} {decode1}] /Filter /JBIG2Decode /Length {} >>",
+                mask.width,
+                mask.height,
+                mask.data.len()
+            ),
+            ResolvedMaskCodec::Ccitt4 => format!(
+                "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ImageMask true /BitsPerComponent 1 /Decode [{decode0} {decode1}] /Filter /CCITTFaxDecode /DecodeParms << /K -1 /Columns {} /Rows {} /BlackIs1 {} /EndOfBlock true >> /Length {} >>",
+                mask.width,
+                mask.height,
+                mask.width,
+                mask.height,
+                if mask.black_is_1.unwrap_or(true) {
+                    "true"
+                } else {
+                    "false"
+                },
+                mask.data.len()
+            ),
+            ResolvedMaskCodec::Flate => format!(
+                "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ImageMask true /BitsPerComponent 1 /Decode [{decode0} {decode1}] /Filter /FlateDecode /Length {} >>",
+                mask.width,
+                mask.height,
+                mask.data.len()
+            ),
+        };
+        self.write_stream_object(id, &dict, &mask.data)?;
+        Ok(id)
+    }
+
+    fn write_indexed_xobject(&mut self, idx: &crate::encoders::IndexedResult) -> Result<u32> {
+        let pal_comp = deflate_bytes(&idx.palette)?;
+        let pal_id = self.alloc_id();
+        let pal_dict = format!("<< /Filter /FlateDecode /Length {} >>", pal_comp.len());
+        self.write_stream_object(pal_id, &pal_dict, &pal_comp)?;
+
+        let id = self.alloc_id();
+        let decode_parms = if idx.predictor != 1 {
+            format!(
+                " /DecodeParms << /Predictor {} /Colors 1 /BitsPerComponent 8 /Columns {} >>",
+                idx.predictor, idx.width
+            )
+        } else {
+            String::new()
+        };
+        let dict = format!(
+            "<< /Type /XObject /Subtype /Image /Width {} /Height {} /BitsPerComponent 8 /ColorSpace [/Indexed /DeviceRGB {} {pal_id} 0 R] /Filter /FlateDecode{decode_parms} /Length {} >>",
+            idx.width,
+            idx.height,
+            idx.num_colors.saturating_sub(1),
+            idx.flate_data.len()
+        );
+        self.write_stream_object(id, &dict, &idx.flate_data)?;
+        Ok(id)
+    }
+
+    /// Stream one encoded page immediately to disk and drop its buffers.
+    pub fn write_page(&mut self, payload: PagePayload) -> Result<()> {
+        let w_pt = payload.width_pt;
+        let h_pt = payload.height_pt;
+        let mut xobj_refs = Vec::new();
+        let mut cmds = Vec::new();
+
+        match &payload.body {
+            PageBody::Mrc(mrc) => {
+                if let Some(bg_bytes) = &mrc.bg_jpeg {
+                    let bg_id = self.write_jpeg_xobject(bg_bytes, mrc.bg_width, mrc.bg_height)?;
+                    xobj_refs.push(format!("/Bg {bg_id} 0 R"));
+                    cmds.push(format!("q {w_pt:.4} 0 0 {h_pt:.4} 0 0 cm /Bg Do Q"));
+                }
+                let mask_id = self.write_mask_xobject(&mrc.mask)?;
+                xobj_refs.push(format!("/Mask {mask_id} 0 R"));
+                cmds.push(format!(
+                    "q 0 0 0 rg {w_pt:.4} 0 0 {h_pt:.4} 0 0 cm /Mask Do Q"
+                ));
+            }
+            PageBody::Adaptive(adp) => {
+                let im_id = match &adp.stream {
+                    AdaptiveStream::Jpeg(j) => {
+                        self.write_jpeg_xobject(&j.data, adp.width, adp.height)?
+                    }
+                    AdaptiveStream::Indexed(idx) => self.write_indexed_xobject(idx)?,
+                };
+                xobj_refs.push(format!("/Im0 {im_id} 0 R"));
+                cmds.push(format!("q {w_pt:.4} 0 0 {h_pt:.4} 0 0 cm /Im0 Do Q"));
+            }
+        }
+
+        let mut ext_gstate_entry = String::new();
+        if let Some(wm) = &self.wm_ids {
+            xobj_refs.push(format!("/WmImg {} 0 R", wm.img_id));
+            ext_gstate_entry = format!(" /ExtGState << /WmGs {} 0 R >>", wm.gs_id);
+            cmds.push(format!(
+                "q /WmGs gs {w_pt:.4} 0 0 {h_pt:.4} 0 0 cm /WmImg Do Q"
+            ));
+        }
+
+        let content_raw = cmds.join("\n");
+        let content_comp = deflate_bytes(content_raw.as_bytes())?;
+        let content_id = self.alloc_id();
+        let content_dict = format!("<< /Filter /FlateDecode /Length {} >>", content_comp.len());
+        self.write_stream_object(content_id, &content_dict, &content_comp)?;
+
+        let page_id = self.alloc_id();
+        let page_dict = format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w_pt:.4} {h_pt:.4}] /Resources << /XObject << {} >>{ext_gstate_entry} >> /Contents {content_id} 0 R >>",
+            xobj_refs.join(" ")
+        );
+        self.write_raw_object(page_id, page_dict.as_bytes())?;
+        self.page_ids.push((payload.page_index, page_id));
+        Ok(())
+    }
+
+    fn write_outline_siblings(
+        &mut self,
+        nodes: &[OutlineNode],
+        parent_id: u32,
+        ordered_page_ids: &[u32],
+    ) -> Result<(Option<u32>, Option<u32>, usize)> {
+        if nodes.is_empty() {
+            return Ok((None, None, 0));
+        }
+        let ids: Vec<u32> = (0..nodes.len()).map(|_| self.alloc_id()).collect();
+        let mut total_visible = 0usize;
+
+        for (i, node) in nodes.iter().enumerate() {
+            let my_id = ids[i];
+            let (first_child, last_child, desc_count) =
+                self.write_outline_siblings(&node.children, my_id, ordered_page_ids)?;
+            total_visible += 1 + desc_count;
+
+            let target_page = ordered_page_ids[node
+                .page_index
+                .min(ordered_page_ids.len().saturating_sub(1))];
+            let mut parts = vec![
+                format!("/Title {}", format_pdf_string(&node.title)),
+                format!("/Parent {parent_id} 0 R"),
+                format!("/Dest [{target_page} 0 R /Fit]"),
+            ];
+            if i > 0 {
+                parts.push(format!("/Prev {} 0 R", ids[i - 1]));
+            }
+            if i + 1 < ids.len() {
+                parts.push(format!("/Next {} 0 R", ids[i + 1]));
+            }
+            if let (Some(fc), Some(lc)) = (first_child, last_child) {
+                parts.push(format!("/First {fc} 0 R"));
+                parts.push(format!("/Last {lc} 0 R"));
+                parts.push(format!("/Count {desc_count}"));
+            }
+            let dict = format!("<< {} >>", parts.join(" "));
+            self.write_raw_object(my_id, dict.as_bytes())?;
+        }
+
+        Ok((Some(ids[0]), ids.last().copied(), total_visible))
+    }
+
+    /// Finalize outlines, page tree, xref table, sync to disk, and atomically rename to target path.
+    pub fn finish(mut self, toc_items: &[TocItem]) -> Result<usize> {
+        self.page_ids.sort_by_key(|&(idx, _)| idx);
+        let ordered_page_ids: Vec<u32> = self.page_ids.iter().map(|&(_, id)| id).collect();
+        let kids: String = ordered_page_ids
+            .iter()
+            .map(|id| format!("{id} 0 R"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let pages_dict = format!(
+            "<< /Type /Pages /Count {} /Kids [{kids}] >>",
+            ordered_page_ids.len()
+        );
+        self.write_raw_object(2, pages_dict.as_bytes())?;
+
+        let mut bm_count = 0usize;
+        let mut catalog_parts = vec!["/Type /Catalog".to_string(), "/Pages 2 0 R".to_string()];
+
+        if !toc_items.is_empty() && !ordered_page_ids.is_empty() {
+            let forest = build_outline_forest(toc_items);
+            let outlines_id = self.alloc_id();
+            let (first, last, count) =
+                self.write_outline_siblings(&forest, outlines_id, &ordered_page_ids)?;
+            if let (Some(f), Some(l)) = (first, last) {
+                let outlines_dict =
+                    format!("<< /Type /Outlines /First {f} 0 R /Last {l} 0 R /Count {count} >>");
+                self.write_raw_object(outlines_id, outlines_dict.as_bytes())?;
+                catalog_parts.push(format!("/Outlines {outlines_id} 0 R"));
+                catalog_parts.push("/PageMode /UseOutlines".to_string());
+                bm_count = toc_items.len();
+            }
+        }
+
+        let catalog_dict = format!("<< {} >>", catalog_parts.join(" "));
+        self.write_raw_object(1, catalog_dict.as_bytes())?;
+
+        let xref_offset = self.pos;
+        let total_objects = self.next_id;
+        let mut xref = format!("xref\n0 {total_objects}\n0000000000 65535 f \n");
+        for id in 1..total_objects {
+            let off = self.offsets.get(&id).copied().unwrap_or(0);
+            use std::fmt::Write as _;
+            let _ = writeln!(xref, "{off:010} 00000 n ");
+        }
+        let trailer = format!(
+            "{xref}trailer\n<< /Size {total_objects} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n"
+        );
+        self.write_bytes(trailer.as_bytes())?;
+
+        if let Some(mut buf) = self.writer.take() {
+            buf.flush()?;
+            let file = buf
+                .into_inner()
+                .map_err(|e| CoreError::PdfBuild(format!("flush buffer: {}", e.error())))?;
+            file.sync_data()?;
+        }
+
+        std::fs::rename(&self.tmp_path, &self.out_path)?;
+        self.committed = true;
+        Ok(bm_count)
+    }
+}
+
+impl Drop for StreamingPdfWriter {
+    fn drop(&mut self) {
+        self.writer.take();
+        if !self.committed && self.tmp_path.exists() {
+            let _ = std::fs::remove_file(&self.tmp_path);
+        }
+    }
 }
 
 /// Assemble a clean, zero-font, zero-text, anti-copy PDF 1.5 with preserved multi-level outlines.
@@ -252,109 +523,11 @@ pub fn build_pdf_from_payloads(
     out_path: &Path,
     toc_items: &[TocItem],
 ) -> Result<usize> {
-    if let Some(parent) = out_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-
+    let mut writer = StreamingPdfWriter::create(out_path, None)?;
     let mut sorted: Vec<&PagePayload> = payloads.iter().collect();
     sorted.sort_by_key(|p| p.page_index);
-
-    let mut doc = Document::with_version("1.5");
-    let pages_id = doc.new_object_id();
-    let mut page_ids = Vec::with_capacity(sorted.len());
-
     for p in sorted {
-        let w_pt = p.width_pt;
-        let h_pt = p.height_pt;
-        let mut xobjs = lopdf::Dictionary::new();
-        let mut cmds = Vec::new();
-
-        match &p.body {
-            PageBody::Mrc(mrc) => {
-                if let Some(bg_bytes) = &mrc.bg_jpeg {
-                    let bg_id =
-                        make_jpeg_xobject(&mut doc, bg_bytes.clone(), mrc.bg_width, mrc.bg_height);
-                    xobjs.set("Bg", Object::Reference(bg_id));
-                    cmds.push(format!("q {w_pt:.4} 0 0 {h_pt:.4} 0 0 cm /Bg Do Q"));
-                }
-                let mask_id = make_mask_xobject(&mut doc, &mrc.mask);
-                xobjs.set("Mask", Object::Reference(mask_id));
-                cmds.push(format!(
-                    "q 0 0 0 rg {w_pt:.4} 0 0 {h_pt:.4} 0 0 cm /Mask Do Q"
-                ));
-            }
-            PageBody::Adaptive(adp) => {
-                let im_id = match &adp.stream {
-                    AdaptiveStream::Jpeg(j) => {
-                        make_jpeg_xobject(&mut doc, j.data.clone(), adp.width, adp.height)
-                    }
-                    AdaptiveStream::Indexed(idx) => make_indexed_xobject(&mut doc, idx),
-                };
-                xobjs.set("Im0", Object::Reference(im_id));
-                cmds.push(format!("q {w_pt:.4} 0 0 {h_pt:.4} 0 0 cm /Im0 Do Q"));
-            }
-        }
-
-        let mut content_stream =
-            Stream::new(lopdf::Dictionary::new(), cmds.join("\n").into_bytes());
-        let _ = content_stream.compress();
-        let content_id = doc.add_object(content_stream);
-
-        let resources = dictionary! {
-            "XObject" => xobjs,
-        };
-        let page_dict = dictionary! {
-            "Type" => "Page",
-            "Parent" => Object::Reference(pages_id),
-            "MediaBox" => vec![0.0.into(), 0.0.into(), Object::Real(w_pt as f64), Object::Real(h_pt as f64)],
-            "Resources" => resources,
-            "Contents" => Object::Reference(content_id),
-        };
-        let page_id = doc.add_object(page_dict);
-        page_ids.push(page_id);
+        writer.write_page(p.clone())?;
     }
-
-    let kids: Vec<Object> = page_ids.iter().map(|&id| Object::Reference(id)).collect();
-    let pages_dict = dictionary! {
-        "Type" => "Pages",
-        "Count" => page_ids.len() as i64,
-        "Kids" => kids,
-    };
-    doc.objects.insert(pages_id, Object::Dictionary(pages_dict));
-
-    let mut catalog = dictionary! {
-        "Type" => "Catalog",
-        "Pages" => Object::Reference(pages_id),
-    };
-
-    let mut bm_count = 0usize;
-    if !toc_items.is_empty() && !page_ids.is_empty() {
-        let forest = build_outline_forest(toc_items);
-        let outlines_id = doc.new_object_id();
-        let (first, last, count) =
-            write_outline_siblings(&mut doc, &forest, outlines_id, &page_ids);
-        if let (Some(f), Some(l)) = (first, last) {
-            let outlines_dict = dictionary! {
-                "Type" => "Outlines",
-                "First" => Object::Reference(f),
-                "Last" => Object::Reference(l),
-                "Count" => count as i64,
-            };
-            doc.objects
-                .insert(outlines_id, Object::Dictionary(outlines_dict));
-            catalog.set("Outlines", Object::Reference(outlines_id));
-            catalog.set("PageMode", Object::Name(b"UseOutlines".to_vec()));
-            bm_count = toc_items.len();
-        }
-    }
-
-    let catalog_id = doc.add_object(catalog);
-    doc.trailer.set("Root", Object::Reference(catalog_id));
-
-    doc.save(out_path)
-        .map_err(|e| CoreError::PdfBuild(format!("lopdf save: {e}")))?;
-
-    Ok(bm_count)
+    writer.finish(toc_items)
 }

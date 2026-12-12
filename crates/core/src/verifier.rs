@@ -5,11 +5,13 @@ use image::{ImageFormat, RgbImage};
 use lopdf::{Document, Object};
 use serde::Serialize;
 
-use crate::config::RgbBuf;
+use crate::config::{RgbBuf, TocItem};
 use crate::encoders::compute_ssimulacra2;
 use crate::error::{CoreError, Result};
 use crate::morph::resize_rgb;
-use crate::renderer::{create_pdfium, extract_toc_from_doc, render_page_rgb};
+use crate::renderer::{
+    create_pdfium, extract_toc_with_fallback, load_pdf_checked, lock_pdfium, render_page_rgb,
+};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PageVerifyResult {
@@ -30,17 +32,9 @@ pub struct VerifyReport {
     pub page_results: Vec<PageVerifyResult>,
 }
 
-/// Verify anti-copy protection (zero fonts, zero extractable text), bookmarks, and SSIMULACRA2.
-pub fn verify_compressed_pdf(
-    orig_pdf: &Path,
-    comp_pdf: &Path,
-    sample_pages_1based: Option<&[usize]>,
-    compare_dpi: u32,
-) -> Result<VerifyReport> {
-    // 1. Structural anti-copy check via lopdf + PDFium text page inspection
+fn count_font_objects(comp_pdf: &Path) -> Result<usize> {
     let lopdf_doc = Document::load(comp_pdf)
         .map_err(|e| CoreError::PdfBuild(format!("load compressed pdf: {e}")))?;
-
     let mut font_objects = 0usize;
     for obj in lopdf_doc.objects.values() {
         if let Object::Dictionary(d) = obj {
@@ -51,19 +45,28 @@ pub fn verify_compressed_pdf(
             }
         }
     }
+    Ok(font_objects)
+}
 
+/// Verify anti-copy protection (zero fonts, zero extractable text), bookmarks, and SSIMULACRA2.
+pub fn verify_compressed_pdf_with_password(
+    orig_pdf: &Path,
+    comp_pdf: &Path,
+    sample_pages_1based: Option<&[usize]>,
+    compare_dpi: u32,
+    password: Option<&str>,
+) -> Result<VerifyReport> {
+    let font_objects = count_font_objects(comp_pdf)?;
     let pdfium = create_pdfium()?;
-    let orig_doc = pdfium
-        .load_pdf_from_file(orig_pdf, None)
-        .map_err(|e| CoreError::Pdfium(format!("{e}")))?;
-    let comp_doc = pdfium
-        .load_pdf_from_file(comp_pdf, None)
-        .map_err(|e| CoreError::Pdfium(format!("{e}")))?;
+    let _guard = lock_pdfium();
+
+    let orig_doc = load_pdf_checked(pdfium, orig_pdf, password)?;
+    let comp_doc = load_pdf_checked(pdfium, comp_pdf, None)?;
 
     let orig_pages = orig_doc.pages().len() as usize;
     let comp_pages = comp_doc.pages().len() as usize;
-    let orig_bookmarks = extract_toc_from_doc(&orig_doc).len();
-    let comp_bookmarks = extract_toc_from_doc(&comp_doc).len();
+    let orig_bookmarks = extract_toc_with_fallback(&orig_doc, orig_pdf, password).len();
+    let comp_bookmarks = extract_toc_with_fallback(&comp_doc, comp_pdf, None).len();
 
     let mut extracted_text_chars = 0usize;
     for i in 0..comp_pages {
@@ -127,6 +130,15 @@ pub fn verify_compressed_pdf(
     })
 }
 
+pub fn verify_compressed_pdf(
+    orig_pdf: &Path,
+    comp_pdf: &Path,
+    sample_pages_1based: Option<&[usize]>,
+    compare_dpi: u32,
+) -> Result<VerifyReport> {
+    verify_compressed_pdf_with_password(orig_pdf, comp_pdf, sample_pages_1based, compare_dpi, None)
+}
+
 fn rgb_to_png_bytes(rgb: &RgbBuf) -> Result<Vec<u8>> {
     let img = RgbImage::from_raw(rgb.width, rgb.height, rgb.data.clone())
         .ok_or_else(|| CoreError::Encode("preview image size mismatch".into()))?;
@@ -143,24 +155,27 @@ pub struct ComparePreviewPair {
     pub width: u32,
     pub height: u32,
     pub ssim2: f64,
+    pub font_objects_count: usize,
+    pub extracted_text_chars: usize,
+    pub bookmarks: Vec<TocItem>,
     pub orig_png: Vec<u8>,
     pub comp_png: Vec<u8>,
 }
 
-/// Render a matching pair of PNGs for interactive 1:1 split comparison in the desktop UI.
-pub fn render_compare_pair(
+/// Render a matching pair of PNGs with real anti-copy structural checks & bookmarks.
+pub fn render_compare_pair_with_password(
     orig_pdf: &Path,
     comp_pdf: &Path,
     page_1based: usize,
     preview_dpi: u32,
+    password: Option<&str>,
 ) -> Result<ComparePreviewPair> {
+    let font_objects_count = count_font_objects(comp_pdf)?;
     let pdfium = create_pdfium()?;
-    let orig_doc = pdfium
-        .load_pdf_from_file(orig_pdf, None)
-        .map_err(|e| CoreError::Pdfium(format!("{e}")))?;
-    let comp_doc = pdfium
-        .load_pdf_from_file(comp_pdf, None)
-        .map_err(|e| CoreError::Pdfium(format!("{e}")))?;
+    let _guard = lock_pdfium();
+
+    let orig_doc = load_pdf_checked(pdfium, orig_pdf, password)?;
+    let comp_doc = load_pdf_checked(pdfium, comp_pdf, None)?;
 
     let total_pages = comp_doc.pages().len() as usize;
     if total_pages == 0 {
@@ -168,6 +183,20 @@ pub fn render_compare_pair(
     }
     let clamped = page_1based.clamp(1, total_pages);
     let idx = clamped - 1;
+
+    let extracted_text_chars = comp_doc
+        .pages()
+        .get(idx as i32)
+        .ok()
+        .map(|p| {
+            p.text()
+                .ok()
+                .map(|txt| txt.all().chars().filter(|c| !c.is_whitespace()).count())
+                .unwrap_or(0)
+        })
+        .unwrap_or(0);
+
+    let bookmarks = extract_toc_with_fallback(&comp_doc, comp_pdf, None);
 
     let (orig_rgb, _, _) = render_page_rgb(&orig_doc, idx, preview_dpi)?;
     let (mut comp_rgb, _, _) = render_page_rgb(&comp_doc, idx, preview_dpi)?;
@@ -182,10 +211,22 @@ pub fn render_compare_pair(
     Ok(ComparePreviewPair {
         page_1based: clamped,
         total_pages,
-        width: orig_rgb.width,
-        height: orig_rgb.height,
+        width: comp_rgb.width,
+        height: comp_rgb.height,
         ssim2,
+        font_objects_count,
+        extracted_text_chars,
+        bookmarks,
         orig_png,
         comp_png,
     })
+}
+
+pub fn render_compare_pair(
+    orig_pdf: &Path,
+    comp_pdf: &Path,
+    page_1based: usize,
+    preview_dpi: u32,
+) -> Result<ComparePreviewPair> {
+    render_compare_pair_with_password(orig_pdf, comp_pdf, page_1based, preview_dpi, None)
 }

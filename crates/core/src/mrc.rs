@@ -1,5 +1,5 @@
 use crate::classifier::{detect_photo_regions, DocPageAnalysis};
-use crate::config::{CompressConfig, RgbBuf};
+use crate::config::{CompressConfig, RgbBuf, WatermarkMode};
 use crate::encoders::{
     encode_jpeg, encode_jpeg_perceptual, encode_mask_1bit, MaskResult, Subsampling,
 };
@@ -123,8 +123,11 @@ pub fn encode_mrc_page(
     if non_white_ratio > 0.0005 || rich_color_px > 25 {
         let has_rich_color = rich_color_px > 120;
 
-        // Clean near-white paper noise to pure (255,255,255) on predominantly white pages
-        if non_white_ratio < 0.15 {
+        // Clean near-white paper noise to pure (255,255,255) on predominantly white pages,
+        // unless BurnIn watermark pixels are baked directly into RGB.
+        let preserve_burnin_wm =
+            config.watermark.is_some() && config.watermark_mode == WatermarkMode::BurnIn;
+        if non_white_ratio < 0.15 && !preserve_burnin_wm {
             for px in bg_full.data.chunks_exact_mut(3) {
                 let min_c = px[0].min(px[1]).min(px[2]);
                 let max_c = px[0].max(px[1]).max(px[2]);

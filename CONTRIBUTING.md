@@ -6,18 +6,19 @@
 
 ```text
 minRasterPDF/
-├── Cargo.toml                  # Rust Workspace 配置（v0.2.1，Apache-2.0）
+├── Cargo.toml                  # Rust Workspace 配置（v0.4.0，Apache-2.0）
 ├── package.json                # Tauri v2 + React 19 前端配置
 ├── crates/
-│   ├── core/                   # 纯 Rust 压缩内核（PDFium 渲染、MRC、PPT 自适应、水印、防复制校验）
+│   ├── core/                   # 纯 Rust 压缩内核（PDFium 渲染、MRC、PPT 自适应、双模式水印、流式写入、防复制校验）
 │   └── cli/                    # minrasterpdf 命令行工具（compress / rasterize / batch / verify / doctor）
-├── src-tauri/                  # Tauri v2 桌面宿主（最小化权限白名单、批处理调度与 1:1 对比 IPC）
+├── src-tauri/                  # Tauri v2 桌面宿主（最小化权限白名单、批处理调度与二进制 1:1 对比 IPC）
 ├── src/                        # React 19 + TypeScript + Vite 横向分层工作台
 ├── scripts/
 │   ├── fetch-pdfium.sh         # 自动获取各平台 PDFium 动态库（不入库）
 │   └── package-release.sh      # 统一打包带版本号的桌面端与 CLI 发布归档及 SHA256SUMS
 ├── docs/
 │   ├── assets/                 # README 视觉资产（logo / architecture / tech-route，已压缩体积）
+│   ├── packaging/              # Homebrew Cask 与 Windows Winget 分发清单模板
 │   ├── ci.example.yml          # GitHub Actions 三端 CI 模板（需要时复制至 .github/workflows/ci.yml）
 │   └── release.example.yml     # GitHub Actions 多端发版模板（所有 Release 资产自动携带版本号）
 ├── CHANGELOG.md

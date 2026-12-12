@@ -2640,7 +2640,7 @@ dependencies = [
 
 [[package]]
 name = "minrasterpdf-cli"
-version = "0.2.1"
+version = "0.4.0"
 dependencies = [
  "clap",
  "minrasterpdf-core",
@@ -2649,7 +2649,7 @@ dependencies = [
 
 [[package]]
 name = "minrasterpdf-core"
-version = "0.2.1"
+version = "0.4.0"
 dependencies = [
  "ab_glyph",
  "fax",
@@ -2670,7 +2670,7 @@ dependencies = [
 
 [[package]]
 name = "minrasterpdf-desktop"
-version = "0.2.1"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "minrasterpdf-core",

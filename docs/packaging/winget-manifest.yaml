@@ -1,0 +1,18 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
+PackageIdentifier: cikorsky.minRasterPDF
+PackageVersion: 0.4.0
+PackageLocale: en-US
+Publisher: cikorsky
+PublisherUrl: https://github.com/cikorsky
+PackageName: minRasterPDF
+PackageUrl: https://github.com/cikorsky/minRasterPDF
+License: Apache-2.0
+LicenseUrl: https://github.com/cikorsky/minRasterPDF/blob/main/LICENSE
+ShortDescription: Cross-platform Pure Rust PDF rasterization and anti-copy compression tool
+Installers:
+  - Architecture: x64
+    InstallerType: msi
+    InstallerUrl: https://github.com/cikorsky/minRasterPDF/releases/download/v0.4.0/minRasterPDF_0.4.0_windows_x64.msi
+    InstallerSha256: REPLACE_WITH_RELEASE_SHA256
+ManifestType: singleton
+ManifestVersion: 1.6.0

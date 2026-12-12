@@ -738,6 +738,109 @@ table.queue-table tr:last-child td {
   pointer-events: none;
 }
 
+.modal-footer-hint {
+  padding: 6px 18px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  background: var(--bg);
+  border-top: 1px solid var(--border-subtle);
+}
+
+/* Watermark panel & live preview */
+.wm-config-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg);
+  border: 1px solid var(--border-subtle);
+  flex-wrap: wrap;
+}
+
+.wm-controls-col {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: 1;
+  min-width: 280px;
+}
+
+.wm-preview-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.wm-preview-canvas {
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  box-shadow: 0 1px 2px rgba(60, 64, 67, 0.08);
+  display: block;
+}
+
+.wm-preview-caption {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+/* Queue source tags & inline controls */
+.source-tag {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 500;
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
+}
+
+.source-tag.vector {
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.route-select-inline {
+  padding: 3px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+}
+
+.suffix-input {
+  width: 112px;
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12.5px;
+}
+
+.batch-progress-summary {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.pwd-modal {
+  background: var(--surface);
+  border-radius: var(--radius-lg);
+  width: min(420px, 92vw);
+  padding: 18px 20px;
+  box-shadow: var(--shadow-modal);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
 .spin {
   animation: spin 1s linear infinite;
 }
