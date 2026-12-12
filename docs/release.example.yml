@@ -1,0 +1,87 @@
+# Copy this template and docs/ci.example.yml to .github/workflows/ when pushing from
+# a token or SSH key with the `workflow` scope, then push tag `v*` to publish.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            platform: mac-arm64
+            target: aarch64-apple-darwin
+          - os: ubuntu-latest
+            platform: linux-x64
+            target: x86_64-unknown-linux-gnu
+          - os: windows-latest
+            platform: win-x64
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Extract version
+        id: meta
+        shell: bash
+        run: |
+          VER=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Install Linux Tauri deps
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      - name: Fetch PDFium binary
+        shell: bash
+        run: ./scripts/fetch-pdfium.sh ${{ matrix.platform }}
+
+      - name: Build CLI and Tauri Desktop Release
+        run: |
+          cargo build --release -p minrasterpdf-cli
+          pnpm install --frozen-lockfile || pnpm install
+          pnpm run build:release
+
+      - name: Stage versioned assets
+        shell: bash
+        run: |
+          mkdir -p dist-release
+          VER="${{ steps.meta.outputs.version }}"
+          if [[ "${{ matrix.os }}" == macos-* ]]; then
+            ./scripts/package-release.sh
+            cp target/release/dist-v${VER}/* dist-release/
+          elif [[ "${{ matrix.os }}" == ubuntu-* ]]; then
+            find target/release/bundle/appimage -name "*.AppImage" -exec cp {} "dist-release/minRasterPDF_${VER}_linux_x86_64.AppImage" \; || true
+            find target/release/bundle/deb -name "*.deb" -exec cp {} "dist-release/minRasterPDF_${VER}_linux_amd64.deb" \; || true
+            tar -czf "dist-release/minrasterpdf_${VER}_cli_linux_x86_64.tar.gz" -C target/release minrasterpdf -C ../.. LICENSE README.md
+          else
+            find target/release/bundle/nsis -name "*.exe" -exec cp {} "dist-release/minRasterPDF_${VER}_windows_x64-setup.exe" \; || true
+            find target/release/bundle/msi -name "*.msi" -exec cp {} "dist-release/minRasterPDF_${VER}_windows_x64.msi" \; || true
+            7z a "dist-release/minrasterpdf_${VER}_cli_windows_x64.zip" ./target/release/minrasterpdf.exe ./LICENSE ./README.md
+          fi
+
+      - name: Upload versioned release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist-release/*

@@ -1,0 +1,15 @@
+[package]
+name = "minrasterpdf-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CLI for minRasterPDF"
+
+[[bin]]
+name = "minrasterpdf"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+minrasterpdf-core = { path = "../core" }
+serde_json = "1"

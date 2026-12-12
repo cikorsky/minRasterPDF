@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/cli",
+    "src-tauri",
+]
+
+[workspace.package]
+version = "0.2.1"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/cikorsky/minRasterPDF"
+authors = ["minRasterPDF Contributors"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = "s"
+panic = "abort"

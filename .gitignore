@@ -1,0 +1,25 @@
+# Build & dependencies
+target/
+node_modules/
+dist/
+*.log
+
+# OS & editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Native binary libraries (fetched via scripts/fetch-pdfium.sh or CI)
+src-tauri/resources/libs/*.dylib
+src-tauri/resources/libs/*.dll
+src-tauri/resources/libs/*.so
+!src-tauri/resources/libs/.gitkeep
+
+# Local test outputs & user files
+outputs/
+*.pdf
+!tests/fixtures/*.pdf
+
+# Tauri generated schema cache
+src-tauri/gen/
